@@ -1,15 +1,31 @@
 from database import create_connection
+from modules.auth import ACTIVE, get_session_account, is_staff, login
+from modules.locations.location import run_location_menu
 
 
-def login(connection):
-    print("! Login not implemented yet.")
-    return True
+def _build_main_menu(current_user):
+    if is_staff(current_user):
+        return [
+            ("1", "Accounts"),
+            ("2", "Locations (includes Incidents, Road Assessments & Report 2)"),
+            ("3", "Citizen Reports"),
+            ("4", "Monitoring Observations"),
+            ("5", "Sign Out"),
+            ("0", "Exit"),
+        ]
+    # Citizen-only menu: citizen report workflows + read-only location browsing
+    return [
+        ("1", "Citizen Reports"),
+        ("2", "Locations (browse only)"),
+        ("3", "Sign Out"),
+        ("0", "Exit"),
+    ]
 
 
 def main():
     connection = create_connection()
     if connection is None:
-        print("Unable to connect to the database. Check your .env settings and MySQL server.")
+        print("We're unable to connect right now. Please try again later.")
         return
 
     current_user = None
@@ -24,7 +40,7 @@ def main():
                 try:
                     choice = input("Select an option: ").strip()
                 except (EOFError, KeyboardInterrupt):
-                    print("\nExiting...")
+                    print("\nGoodbye!")
                     break
 
                 if choice == "1":
@@ -35,39 +51,62 @@ def main():
                 else:
                     print("Invalid choice. Please enter 0 or 1.")
             else:
+                # Reload session account so mid-session role/activation changes apply immediately.
+                refreshed = get_session_account(connection, current_user["acctno"])
+                if refreshed is None or refreshed["active"] != ACTIVE:
+                    print("\nYour account is no longer active, so you have been signed out. Please contact your administrator for help.")
+                    current_user = None
+                    continue
+                current_user = refreshed
+
                 print("\n=== Flood Reporting and Monitoring System ===")
-                print("1. Accounts")
-                print("2. Locations")
-                print("3. Incidents")
-                print("4. Reports")
-                print("5. Monitors")
-                print("6. Road Checks")
-                print("0. Exit")
+                print(f"Signed in as {current_user['fullname']} ({current_user['role']})")
+                options = _build_main_menu(current_user)
+                for key, label in options:
+                    print(f"{key}. {label}")
 
                 try:
                     choice = input("Select an option: ").strip()
                 except (EOFError, KeyboardInterrupt):
-                    print("\nExiting...")
+                    print("\nGoodbye!")
                     break
 
-                match choice:
-                    case "1":
-                        print("Not implemented yet.")
-                    case "2":
-                        print("Not implemented yet.")
-                    case "3":
-                        print("Not implemented yet.")
-                    case "4":
-                        print("Not implemented yet.")
-                    case "5":
-                        print("Not implemented yet.")
-                    case "6":
-                        print("Not implemented yet.")
-                    case "0":
-                        print("Goodbye!")
-                        break
-                    case _:
-                        print("Invalid choice. Please enter a number from 0 to 6.")
+                try:
+                    if is_staff(current_user):
+                        match choice:
+                            case "1":
+                                print("Accounts is not available yet. Please check back later.")
+                            case "2":
+                                run_location_menu(connection, current_user)
+                            case "3":
+                                print("Citizen Reports is not available yet. Please check back later.")
+                            case "4":
+                                print("Monitoring Observations is not available yet. Please check back later.")
+                            case "5":
+                                print("You have been signed out.")
+                                current_user = None
+                            case "0":
+                                print("Goodbye!")
+                                break
+                            case _:
+                                print("Invalid choice. Please enter a number from 0 to 5.")
+                    else:
+                        match choice:
+                            case "1":
+                                print("Citizen Reports is not available yet. Please check back later.")
+                            case "2":
+                                run_location_menu(connection, current_user)
+                            case "3":
+                                print("You have been signed out.")
+                                current_user = None
+                            case "0":
+                                print("Goodbye!")
+                                break
+                            case _:
+                                print("Invalid choice. Please enter a number from 0 to 3.")
+                except (EOFError, KeyboardInterrupt):
+                    print("\nGoodbye!")
+                    break
     finally:
         if connection.is_connected():
             connection.close()

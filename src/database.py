@@ -1,4 +1,7 @@
+from contextlib import contextmanager
+from datetime import timedelta
 import os
+
 import mysql.connector
 from mysql.connector import Error
 
@@ -15,9 +18,8 @@ except ImportError:
 
 
 def create_connection():
-    connection = None
     try:
-        connection = mysql.connector.connect(
+        return mysql.connector.connect(
             host=os.getenv("DB_HOST", "localhost"),
             port=int(os.getenv("DB_PORT", "3306")),
             user=os.getenv("DB_USER", "root"),
@@ -26,54 +28,48 @@ def create_connection():
         )
     except Error as e:
         print(f"The error '{e}' occurred")
-    return connection
-
-
-def execute_query(connection, query, values=None):
-    cursor = connection.cursor()
-    try:
-        if values is not None:
-            cursor.execute(query, values)
-        else:
-            cursor.execute(query)
-        connection.commit()
-        return cursor.rowcount
-    except Error as e:
-        print(f"The error '{e}' occurred")
-        try:
-            connection.rollback()
-        except Error:
-            pass
         return None
-    finally:
-        cursor.close()
 
 
-def fetch_query(connection, query, values=None):
+def fetch_all(connection, query, params=()):
     cursor = connection.cursor(dictionary=True)
     try:
-        if values is not None:
-            cursor.execute(query, values)
-        else:
-            cursor.execute(query)
+        cursor.execute(query, params)
         return cursor.fetchall()
-    except Error as e:
-        print(f"The error '{e}' occurred")
-        return []
     finally:
         cursor.close()
 
 
-def fetch_one(connection, query, values=None):
+def fetch_one(connection, query, params=()):
+    rows = fetch_all(connection, query, params)
+    return rows[0] if rows else None
+
+
+@contextmanager
+def transaction(connection):
+    if connection.in_transaction:
+        # End any read snapshot left open so we see the latest saved data.
+        connection.commit()
+    connection.start_transaction()
     cursor = connection.cursor(dictionary=True)
     try:
-        if values is not None:
-            cursor.execute(query, values)
-        else:
-            cursor.execute(query)
-        return cursor.fetchone()
-    except Error as e:
-        print(f"The error '{e}' occurred")
-        return None
+        yield cursor
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
     finally:
         cursor.close()
+
+
+# Wrap text as '%text%' for SQL LIKE contains searches, escaping literal % and _.
+def like_pattern(text):
+    if not text:
+        return None
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+# Exclusive next-day upper bound so an inclusive end date covers the full final day.
+def day_after(day):
+    return day + timedelta(days=1) if day else None
