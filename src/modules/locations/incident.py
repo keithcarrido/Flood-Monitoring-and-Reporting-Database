@@ -4,7 +4,7 @@ from datetime import datetime
 from database import day_after, fetch_all, fetch_one, transaction
 from modules.auth import ACTIVE, STAFF_ROLES, is_staff, require_staff
 from modules.display import print_fields, print_header, print_table
-from modules.enum import INCIDENT_STATES
+from modules.enum import load_incident_states
 from modules.prompts import (
     InputCancelled,
     choose_menu_option,
@@ -119,6 +119,18 @@ def list_eligible_staff(connection):
 # Rule checks used inside transactions
 # --------------------------------------------------------------------------
 
+def _check_incident_status(cursor, status):
+    cursor.execute("SELECT status FROM statustype WHERE status = %s", (status,))
+    if cursor.fetchone() is None:
+        cursor.execute("SELECT status FROM statustype ORDER BY status")
+        allowed = ""
+        for row in cursor.fetchall():
+            if allowed:
+                allowed += ", "
+            allowed += row["status"]
+        raise RuleViolation(f"Incident state must be one of: {allowed}.")
+
+
 def _check_not_future(moment, label):
     if not isinstance(moment, datetime):
         raise RuleViolation(f"{label} is required.")
@@ -177,6 +189,32 @@ def _check_closure_time(incident, closedat, latest_linked):
         )
 
 
+# Incidents at one point may not overlap in time. A missing closure time means
+# "still open", so that incident runs on with no end.
+def _check_no_overlap(cursor, locno, openedat, closedat, exclude_incno=None):
+    query = """
+        SELECT incno, openedat, closedat
+        FROM incident
+        WHERE locno = %(locno)s
+          AND (%(exclude)s IS NULL OR incno <> %(exclude)s)
+        ORDER BY openedat
+    """
+    cursor.execute(query, {"locno": locno, "exclude": exclude_incno})
+    for other in cursor.fetchall():
+        other_ends_after_start = other["closedat"] is None or other["closedat"] > openedat
+        this_ends_after_other_start = closedat is None or closedat > other["openedat"]
+        if other_ends_after_start and this_ends_after_other_start:
+            if other["closedat"] is None:
+                other_end = "still open"
+            else:
+                other_end = f"{other['closedat']:%Y-%m-%d %H:%M}"
+            raise RuleViolation(
+                f"Incident {other['incno']} at {locno} already covers this time "
+                f"({other['openedat']:%Y-%m-%d %H:%M} to {other_end}). "
+                "Incidents at one point cannot overlap."
+            )
+
+
 def _next_incident_number(cursor):
     cursor.execute("SELECT incno FROM incident FOR UPDATE")
     highest = 0
@@ -205,6 +243,9 @@ def open_incident(connection, locno, openedby, openedat, summary):
             raise RuleViolation(f"{locno} already has an open incident ({already_open['incno']}).")
 
         _check_staff_eligible(cursor, openedby, openedat)
+        _check_incident_status(cursor, "Open")
+        # The new incident is open, so it must start after every earlier one closed.
+        _check_no_overlap(cursor, locno, openedat, None)
 
         incno = _next_incident_number(cursor)
         query = """
@@ -219,6 +260,15 @@ def correct_incident(connection, incno, loaded_revno, summary, openedat, closeda
     _check_not_future(openedat, "Opening time")
     summary = validate_required_text(summary, "Occurrence summary", 255)
     with transaction(connection) as cursor:
+        # Lock the location first (same order as open_incident) so corrections and
+        # openings at one point are saved one at a time. An incident's location never changes.
+        cursor.execute("SELECT locno FROM incident WHERE incno = %s", (incno,))
+        located = cursor.fetchone()
+        if located is None:
+            raise RuleViolation(f"Incident {incno} no longer exists.")
+        cursor.execute("SELECT locno FROM location WHERE locno = %s FOR UPDATE", (located["locno"],))
+        cursor.fetchone()
+
         incident = _lock_incident(cursor, incno, loaded_revno)
         earliest_monitoring, latest_linked = _linked_time_bounds(cursor, incno)
 
@@ -237,6 +287,8 @@ def correct_incident(connection, incno, loaded_revno, summary, openedat, closeda
         else:
             closedat = None
 
+        _check_no_overlap(cursor, incident["locno"], openedat, closedat, exclude_incno=incno)
+
         query = """
             UPDATE incident
             SET summary = %s, openedat = %s, closedat = %s, revno = revno + 1
@@ -253,6 +305,7 @@ def close_incident(connection, incno, loaded_revno, closedat):
 
         _, latest_linked = _linked_time_bounds(cursor, incno)
         _check_closure_time(incident, closedat, latest_linked)
+        _check_incident_status(cursor, "Closed")
 
         query = """
             UPDATE incident
@@ -284,13 +337,14 @@ def delete_incident(connection, incno, loaded_revno):
 # SCREENS: command-line menus
 # ==========================================================================
 
+# Management needs a signed-in Staff or Both account; no user means view only.
 def _can_manage(current_user):
-    return current_user is None or is_staff(current_user)
+    return is_staff(current_user)
 
 
+# Always rechecks the saved account; a missing user is refused, not let through.
 def _check_staff_access(connection, current_user, action_label):
-    if current_user is not None:
-        require_staff(connection, current_user, action_label)
+    require_staff(connection, current_user, action_label)
 
 
 def run_incident_workspace(connection, location, current_user=None):
@@ -323,7 +377,7 @@ def run_incident_workspace(connection, location, current_user=None):
 def _search_and_view(connection, location, current_user=None):
     print("Search filters - press Enter to skip any of them.")
     incno = prompt_text("Incident reference (exact)", 8, required=False)
-    status = prompt_choice("Incident state", INCIDENT_STATES, allow_all=True)
+    status = prompt_choice("Incident state", load_incident_states(connection), allow_all=True)
     opened_from, opened_to = prompt_date_range("Opened on or after", "Opened on or before")
     openedby = prompt_text("Opening staff account reference", 8, required=False)
     filters = {
@@ -376,10 +430,11 @@ def _run_incident_detail(connection, incno, current_user=None):
 
 def _show_incident(connection, incident):
     print_header(f"Incident {incident['incno']}")
+    states = load_incident_states(connection)
     print_fields([
         ("Reference", incident["incno"]),
         ("Location", f"{incident['locno']} - {incident['locname']} ({incident['loctype']})"),
-        ("State", incident["status"]),
+        ("State", f"{incident['status']} - {states[incident['status']]}"),
         ("Opened at", incident["openedat"]),
         ("Opened by", f"{incident['openedby']} - {incident['openername']}"),
         ("Closed at", incident["closedat"] if incident["closedat"] else "(still open)"),

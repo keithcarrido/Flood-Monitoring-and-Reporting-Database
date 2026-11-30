@@ -1,6 +1,7 @@
 from database import create_connection
 from modules.auth import ACTIVE, get_session_account, is_staff, login
 from modules.locations.location import run_location_menu
+from modules.reports.menu import run_report_menu
 
 
 def _build_main_menu(current_user):
@@ -79,7 +80,7 @@ def main():
                             case "2":
                                 run_location_menu(connection, current_user)
                             case "3":
-                                print("Citizen Reports is not available yet. Please check back later.")
+                                run_report_menu(connection, current_user)
                             case "4":
                                 print("Monitoring Observations is not available yet. Please check back later.")
                             case "5":
@@ -93,7 +94,7 @@ def main():
                     else:
                         match choice:
                             case "1":
-                                print("Citizen Reports is not available yet. Please check back later.")
+                                run_report_menu(connection, current_user)
                             case "2":
                                 run_location_menu(connection, current_user)
                             case "3":

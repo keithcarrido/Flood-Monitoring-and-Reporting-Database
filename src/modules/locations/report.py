@@ -3,12 +3,11 @@ from datetime import date
 from database import day_after, fetch_all, fetch_one
 from modules.auth import require_staff
 from modules.display import format_value, print_header, print_table
-from modules.enum import INCIDENT_STATES, LOCATION_TYPES
+from modules.enum import load_incident_states, load_location_types
 from modules.prompts import prompt_choice, prompt_date, prompt_int, prompt_text
 from modules.validate import RuleViolation, validate_int_range
 
 REPORT_TITLE = "Report 2: Incident Openings by Location"
-RESPONSIBLE_MEMBER = "Member 2"
 DEFAULT_START = date(2025, 1, 1)
 DEFAULT_END = date(2025, 12, 31)
 
@@ -24,9 +23,9 @@ def incident_openings_by_location(connection, start_date, end_date,
     if start_date > end_date:
         raise RuleViolation("The start date must be no later than the end date.")
     validate_int_range(minimum, "Minimum opening count", minimum=0)
-    if loctype is not None and loctype not in LOCATION_TYPES:
-        raise RuleViolation("Physical type must be 'Road' or 'Residential'.")
-    if status is not None and status not in INCIDENT_STATES:
+    if loctype is not None and loctype not in load_location_types(connection):
+        raise RuleViolation(f"Physical type '{loctype}' is not a registered location type.")
+    if status is not None and status not in load_incident_states(connection):
         raise RuleViolation("Incident state must be 'Open' or 'Closed'.")
 
     # Incident filters sit in the LEFT JOIN (not the WHERE), so locations with no
@@ -102,21 +101,19 @@ def _prompt_location_filter(connection):
 
 
 def run_incident_openings_report(connection, current_user=None):
-    if current_user is not None:
-        require_staff(connection, current_user, "run Report 2: Incident Openings by Location")
+    require_staff(connection, current_user, "run Report 2: Incident Openings by Location")
     print_header(REPORT_TITLE)
     print("Type /c at any prompt to cancel. Leave a filter blank to include everything.")
 
     start, end = _prompt_period()
     locno = _prompt_location_filter(connection)
-    loctype = prompt_choice("Physical type", LOCATION_TYPES, allow_all=True)
-    status = prompt_choice("Current incident state", INCIDENT_STATES, allow_all=True)
+    loctype = prompt_choice("Physical type", load_location_types(connection), allow_all=True)
+    status = prompt_choice("Current incident state", load_incident_states(connection), allow_all=True)
     minimum = prompt_int("Minimum opening count", minimum=0, default=0)
 
     rows = incident_openings_by_location(connection, start, end, locno, loctype, status, minimum)
 
     print_header(REPORT_TITLE)
-    print(f"  Responsible member : {RESPONSIBLE_MEMBER}")
     print(f"  Period (inclusive) : {format_value(start)} to {format_value(end)}")
     print("  Date basis         : incident opening time")
     print(f"  Location           : {locno or 'All'}")

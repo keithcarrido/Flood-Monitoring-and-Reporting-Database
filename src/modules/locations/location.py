@@ -3,7 +3,7 @@ import re
 from database import fetch_all, fetch_one, like_pattern, transaction
 from modules.auth import is_staff, require_staff
 from modules.display import print_fields, print_header, print_table
-from modules.enum import LOCATION_TYPES
+from modules.enum import load_location_types
 from modules.locations.incident import run_incident_workspace, search_incidents
 from modules.locations.report import run_incident_openings_report
 from modules.locations.roadcheck import ASSESSMENT_LIST_COLUMNS, run_roadcheck_workspace, search_roadchecks
@@ -19,9 +19,15 @@ from modules.prompts import (
 )
 from modules.validate import RuleViolation, StaleRecordError, validate_int_range, validate_required_text
 
-LOCATION_FIELDS = """
-    locno, locname, brgycode, brgyname, landmark, loctype,
-    roadname, lanes, sitename, hhest, revno
+# The barangay name lives in barangay; Road and Residential details live in
+# roadloc and resloc. LEFT JOIN keeps the inapplicable subtype columns as NULL.
+LOCATION_QUERY = """
+    SELECT l.locno, l.locname, l.brgycode, b.brgyname, l.landmark, l.loctype,
+           rd.roadname, rd.lanes, rs.sitename, rs.hhest, l.revno
+    FROM location l
+    JOIN barangay b ON b.brgycode = l.brgycode
+    LEFT JOIN roadloc rd ON rd.locno = l.locno
+    LEFT JOIN resloc rs ON rs.locno = l.locno
 """
 
 LOCATION_LIST_COLUMNS = [
@@ -45,15 +51,13 @@ MAX_HOUSEHOLDS = 4294967295  # INT UNSIGNED
 # --------------------------------------------------------------------------
 
 def search_locations(connection, locno=None, name=None, barangay=None, landmark=None, loctype=None):
-    query = f"""
-        SELECT {LOCATION_FIELDS}
-        FROM location
-        WHERE (%(locno)s IS NULL OR locno = %(locno)s)
-          AND (%(name)s IS NULL OR locname LIKE %(name)s)
-          AND (%(barangay)s IS NULL OR brgycode = %(barangay)s OR brgyname LIKE %(barangay_like)s)
-          AND (%(landmark)s IS NULL OR landmark LIKE %(landmark)s)
-          AND (%(loctype)s IS NULL OR loctype = %(loctype)s)
-        ORDER BY locname, locno
+    query = LOCATION_QUERY + """
+        WHERE (%(locno)s IS NULL OR l.locno = %(locno)s)
+          AND (%(name)s IS NULL OR l.locname LIKE %(name)s)
+          AND (%(barangay)s IS NULL OR l.brgycode = %(barangay)s OR b.brgyname LIKE %(barangay_like)s)
+          AND (%(landmark)s IS NULL OR l.landmark LIKE %(landmark)s)
+          AND (%(loctype)s IS NULL OR l.loctype = %(loctype)s)
+        ORDER BY l.locname, l.locno
     """
     return fetch_all(connection, query, {
         "locno": locno,
@@ -66,21 +70,26 @@ def search_locations(connection, locno=None, name=None, barangay=None, landmark=
 
 
 def get_location(connection, locno):
-    return fetch_one(connection, f"SELECT {LOCATION_FIELDS} FROM location WHERE locno = %s", (locno,))
+    return fetch_one(connection, LOCATION_QUERY + "WHERE l.locno = %s", (locno,))
 
 
 def list_barangays(connection):
     query = """
-        SELECT brgycode, MIN(brgyname) AS brgyname, COUNT(*) AS points
-        FROM location
-        GROUP BY brgycode
-        ORDER BY brgycode
+        SELECT b.brgycode, b.brgyname, b.revno, COUNT(l.locno) AS points
+        FROM barangay b
+        LEFT JOIN location l ON l.brgycode = b.brgycode
+        GROUP BY b.brgycode, b.brgyname, b.revno
+        ORDER BY b.brgycode
     """
     return fetch_all(connection, query)
 
 
+def get_barangay(connection, brgycode):
+    return fetch_one(connection, "SELECT brgycode, brgyname, revno FROM barangay WHERE brgycode = %s", (brgycode,))
+
+
 def get_barangay_name(connection, brgycode):
-    row = fetch_one(connection, "SELECT brgyname FROM location WHERE brgycode = %s LIMIT 1", (brgycode,))
+    row = get_barangay(connection, brgycode)
     return row["brgyname"] if row else None
 
 
@@ -131,7 +140,11 @@ def _validate_location_details(details, require_locno=False):
         cleaned["locno"] = validate_required_text(details.get("locno"), "Location reference", 8)
     cleaned["locname"] = validate_required_text(details.get("locname"), "Point name", 100)
     cleaned["brgycode"] = validate_required_text(details.get("brgycode"), "Barangay code", 8)
-    cleaned["brgyname"] = validate_required_text(details.get("brgyname"), "Barangay name", 80)
+    # The name is only used when the code is new and a barangay row must be added.
+    if details.get("brgyname") is not None:
+        cleaned["brgyname"] = validate_required_text(details.get("brgyname"), "Barangay name", 80)
+    else:
+        cleaned["brgyname"] = None
     cleaned["landmark"] = validate_required_text(details.get("landmark"), "Landmark description", 180)
     validate_type_details(cleaned)
     if cleaned["loctype"] == "Road":
@@ -141,30 +154,36 @@ def _validate_location_details(details, require_locno=False):
     return cleaned
 
 
-def _check_barangay_consistency(cursor, brgycode, brgyname, exclude_locno=None):
-    query = """
-        SELECT brgyname
-        FROM location
-        WHERE brgycode = %(brgycode)s
-          AND (%(exclude)s IS NULL OR locno <> %(exclude)s)
-        FOR UPDATE
-    """
-    cursor.execute(query, {"brgycode": brgycode, "exclude": exclude_locno})
+# A registered code keeps its saved name; a new code is added with the typed name.
+def _ensure_barangay(cursor, brgycode, brgyname):
+    cursor.execute("SELECT brgyname FROM barangay WHERE brgycode = %s FOR UPDATE", (brgycode,))
+    if cursor.fetchone():
+        return
+    if brgyname is None:
+        raise RuleViolation(f"Barangay {brgycode} is not registered. Enter its name to add it.")
+    cursor.execute("INSERT INTO barangay (brgycode, brgyname, revno) VALUES (%s, %s, 1)", (brgycode, brgyname))
 
-    registered_names = set()
-    for row in cursor.fetchall():
-        registered_names.add(row["brgyname"])
 
-    if len(registered_names) > 0 and registered_names != {brgyname}:
-        current_name = sorted(registered_names)[0]
-        raise RuleViolation(
-            f"Barangay {brgycode} is currently registered as '{current_name}'. "
-            "Use 'Rename a barangay' to change it for all its locations."
-        )
+def _check_location_type(cursor, loctype):
+    cursor.execute("SELECT loctype FROM loctype WHERE loctype = %s", (loctype,))
+    if cursor.fetchone() is None:
+        raise RuleViolation(f"Physical type '{loctype}' is not a registered location type.")
+
+
+# Clear both subtype rows, then add the one that matches the physical type.
+def _save_type_details(cursor, locno, cleaned):
+    cursor.execute("DELETE FROM roadloc WHERE locno = %s", (locno,))
+    cursor.execute("DELETE FROM resloc WHERE locno = %s", (locno,))
+    if cleaned["loctype"] == "Road":
+        query = "INSERT INTO roadloc (locno, roadname, lanes) VALUES (%s, %s, %s)"
+        cursor.execute(query, (locno, cleaned["roadname"], cleaned["lanes"]))
+    else:
+        query = "INSERT INTO resloc (locno, sitename, hhest) VALUES (%s, %s, %s)"
+        cursor.execute(query, (locno, cleaned["sitename"], cleaned["hhest"]))
 
 
 def _lock_location(cursor, locno):
-    cursor.execute(f"SELECT {LOCATION_FIELDS} FROM location WHERE locno = %s FOR UPDATE", (locno,))
+    cursor.execute("SELECT locno, loctype, revno FROM location WHERE locno = %s FOR UPDATE", (locno,))
     location = cursor.fetchone()
     if location is None:
         raise RuleViolation(f"Location {locno} no longer exists.")
@@ -190,15 +209,15 @@ def create_location(connection, details):
         if cursor.fetchone():
             raise RuleViolation(f"Location reference {cleaned['locno']} already exists.")
 
-        _check_barangay_consistency(cursor, cleaned["brgycode"], cleaned["brgyname"])
+        _ensure_barangay(cursor, cleaned["brgycode"], cleaned["brgyname"])
+        _check_location_type(cursor, cleaned["loctype"])
 
         query = """
-            INSERT INTO location (locno, locname, brgycode, brgyname, landmark, loctype,
-                                  roadname, lanes, sitename, hhest, revno)
-            VALUES (%(locno)s, %(locname)s, %(brgycode)s, %(brgyname)s, %(landmark)s, %(loctype)s,
-                    %(roadname)s, %(lanes)s, %(sitename)s, %(hhest)s, 1)
+            INSERT INTO location (locno, locname, brgycode, landmark, loctype, revno)
+            VALUES (%(locno)s, %(locname)s, %(brgycode)s, %(landmark)s, %(loctype)s, 1)
         """
         cursor.execute(query, cleaned)
+        _save_type_details(cursor, cleaned["locno"], cleaned)
 
 
 def update_location(connection, locno, loaded_revno, details):
@@ -216,14 +235,13 @@ def update_location(connection, locno, loaded_revno, details):
                     f"{incidents} incident(s) depend on {locno}."
                 )
 
-        _check_barangay_consistency(cursor, cleaned["brgycode"], cleaned["brgyname"], exclude_locno=locno)
+        _ensure_barangay(cursor, cleaned["brgycode"], cleaned["brgyname"])
+        _check_location_type(cursor, cleaned["loctype"])
 
         query = """
             UPDATE location
-            SET locname = %(locname)s, brgycode = %(brgycode)s, brgyname = %(brgyname)s,
+            SET locname = %(locname)s, brgycode = %(brgycode)s,
                 landmark = %(landmark)s, loctype = %(loctype)s,
-                roadname = %(roadname)s, lanes = %(lanes)s,
-                sitename = %(sitename)s, hhest = %(hhest)s,
                 revno = revno + 1
             WHERE locno = %(locno)s AND revno = %(revno)s
         """
@@ -231,25 +249,31 @@ def update_location(connection, locno, loaded_revno, details):
         params["locno"] = locno
         params["revno"] = loaded_revno
         cursor.execute(query, params)
+        _save_type_details(cursor, locno, cleaned)
 
 
-def correct_barangay_name(connection, brgycode, expected_name, new_name):
+# One row holds the name, so a rename is a single update seen by every location.
+def correct_barangay_name(connection, brgycode, expected_name, new_name, loaded_revno=None):
     brgycode = validate_required_text(brgycode, "Barangay code", 8)
     new_name = validate_required_text(new_name, "New barangay name", 80)
     if new_name == expected_name:
         raise RuleViolation("The new barangay name is the same as the current name.")
     with transaction(connection) as cursor:
-        cursor.execute("SELECT locno, brgyname FROM location WHERE brgycode = %s FOR UPDATE", (brgycode,))
-        points = cursor.fetchall()
-        if not points:
-            raise RuleViolation(f"No location uses barangay code {brgycode}.")
-        for point in points:
-            if point["brgyname"] != expected_name:
-                raise StaleRecordError(f"Barangay {brgycode}")
+        cursor.execute("SELECT brgyname, revno FROM barangay WHERE brgycode = %s FOR UPDATE", (brgycode,))
+        barangay = cursor.fetchone()
+        if barangay is None:
+            raise RuleViolation(f"Barangay {brgycode} is not registered.")
+        if loaded_revno is not None and barangay["revno"] != loaded_revno:
+            raise StaleRecordError(f"Barangay {brgycode}")
+        if barangay["brgyname"] != expected_name:
+            raise StaleRecordError(f"Barangay {brgycode}")
 
-        query = "UPDATE location SET brgyname = %s, revno = revno + 1 WHERE brgycode = %s"
-        cursor.execute(query, (new_name, brgycode))
-        return cursor.rowcount
+        cursor.execute(
+            "UPDATE barangay SET brgyname = %s, revno = revno + 1 WHERE brgycode = %s AND revno = %s",
+            (new_name, brgycode, barangay["revno"]),
+        )
+        cursor.execute("SELECT COUNT(*) AS total FROM location WHERE brgycode = %s", (brgycode,))
+        return cursor.fetchone()["total"]
 
 
 def delete_location(connection, locno, loaded_revno):
@@ -264,6 +288,8 @@ def delete_location(connection, locno, loaded_revno):
                 f"{locno} cannot be deleted: {reports} report(s) and {incidents} incident(s) refer to it."
             )
 
+        cursor.execute("DELETE FROM roadloc WHERE locno = %s", (locno,))
+        cursor.execute("DELETE FROM resloc WHERE locno = %s", (locno,))
         cursor.execute("DELETE FROM location WHERE locno = %s", (locno,))
 
 
@@ -276,20 +302,21 @@ def delete_location(connection, locno, loaded_revno):
 # --------------------------------------------------------------------------
 
 
-def prompt_location_filters():
+def prompt_location_filters(connection):
+    location_types = load_location_types(connection)
     print("Search filters - press Enter to skip any of them.")
     return {
         "locno": prompt_text("Location reference (exact)", 8, required=False),
         "name": prompt_text("Point name contains", 100, required=False),
         "barangay": prompt_text("Barangay code or name", 80, required=False),
         "landmark": prompt_text("Landmark contains", 180, required=False),
-        "loctype": prompt_choice("Physical type", LOCATION_TYPES, allow_all=True),
+        "loctype": prompt_choice("Physical type", location_types, allow_all=True),
     }
 
 
 def search_and_select_location(connection):
     print_header("Find a Location")
-    filters = prompt_location_filters()
+    filters = prompt_location_filters(connection)
     locations = search_locations(connection, **filters)
     if not locations:
         print("  No locations match these filters. Try fewer or different filters.")
@@ -299,13 +326,14 @@ def search_and_select_location(connection):
     return select_row(locations, LOCATION_LIST_COLUMNS, "location")
 
 
+# Management needs a signed-in Staff or Both account; no user means view only.
 def _can_manage(current_user):
-    return current_user is None or is_staff(current_user)
+    return is_staff(current_user)
 
 
+# Always rechecks the saved account; a missing user is refused, not let through.
 def _check_staff_access(connection, current_user, action_label):
-    if current_user is not None:
-        require_staff(connection, current_user, action_label)
+    require_staff(connection, current_user, action_label)
 
 
 def run_location_menu(connection, current_user=None):
@@ -392,12 +420,13 @@ def _show_location(connection, location):
     print_header(f"Location {location['locno']} - {location['locname']}")
     is_road = location["loctype"] == "Road"
     not_applicable = f"(not applicable to {location['loctype']} points)"
+    location_types = load_location_types(connection)
     print_fields([
         ("Reference", location["locno"]),
         ("Point name", location["locname"]),
         ("Barangay", f"{location['brgycode']} - {location['brgyname']}"),
         ("Landmark", location["landmark"]),
-        ("Physical type", f"{location['loctype']} - {LOCATION_TYPES[location['loctype']]}"),
+        ("Physical type", f"{location['loctype']} - {location_types[location['loctype']]}"),
         ("Road name", location["roadname"] if is_road else not_applicable),
         ("Lanes", location["lanes"] if is_road else not_applicable),
         ("Site name", not_applicable if is_road else location["sitename"]),
@@ -442,9 +471,10 @@ def _prompt_barangay(connection, current_code=None):
     registered_name = get_barangay_name(connection, code)
     if registered_name:
         print(f"  Using the registered name for {code}: {registered_name}")
-        return code, registered_name
+        # The name stays in the barangay table; only a new code needs one.
+        return code, None
 
-    print(f"  {code} is a new barangay code.")
+    print(f"  {code} is a new barangay code; it will be added to the barangay register.")
     return code, prompt_text("Barangay name", 80)
 
 
@@ -484,7 +514,7 @@ def _register_location(connection, current_user=None):
     details = {"locno": locno, "locname": prompt_text("Point name", 100)}
     details["brgycode"], details["brgyname"] = _prompt_barangay(connection)
     details["landmark"] = prompt_text("Landmark description", 180)
-    details["loctype"] = prompt_choice("Physical type", LOCATION_TYPES)
+    details["loctype"] = prompt_choice("Physical type", load_location_types(connection))
     details.update(_prompt_type_details(details["loctype"]))
 
     if not confirm(f"Save new location {locno}?"):
@@ -512,7 +542,8 @@ def _edit_location(connection, location, current_user=None):
               f"{dependents['reports']} report(s) and {dependents['incidents']} incident(s) depend on this point.")
         details["loctype"] = location["loctype"]
     else:
-        details["loctype"] = prompt_choice("Physical type", LOCATION_TYPES, default=location["loctype"])
+        details["loctype"] = prompt_choice("Physical type", load_location_types(connection),
+                                           default=location["loctype"])
 
     details.update(_prompt_type_details(details["loctype"], current=location))
 
@@ -527,7 +558,7 @@ def _edit_location(connection, location, current_user=None):
 def _correct_barangay_name(connection, current_user=None):
     _check_staff_access(connection, current_user, "correct barangay names")
     print_header("Correct a Barangay Name")
-    print("The new name is applied to every location in that barangay.")
+    print("The name is saved once in the barangay register, so every location in it shows the new name.")
     barangays = list_barangays(connection)
     if not barangays:
         print("  No barangays are registered yet.")
@@ -535,21 +566,24 @@ def _correct_barangay_name(connection, current_user=None):
 
     print_table(barangays, [("Code", "brgycode"), ("Name", "brgyname"), ("Points", "points")])
     code = prompt_text("Barangay code to correct", 8).upper()
-    current_name = get_barangay_name(connection, code)
-    if current_name is None:
-        print(f"  No location uses barangay code {code}.")
+    barangay = get_barangay(connection, code)
+    if barangay is None:
+        print(f"  Barangay {code} is not registered.")
         return
 
+    current_name = barangay["brgyname"]
     new_name = prompt_text(f"New name for {code}", 80, default=current_name)
     if new_name == current_name:
         print("  The name is unchanged. Nothing was saved.")
         return
-    if not confirm(f"Rename {code} from '{current_name}' to '{new_name}' at every point?"):
+    if not confirm(f"Rename {code} from '{current_name}' to '{new_name}'?"):
         raise InputCancelled
 
     _check_staff_access(connection, current_user, "correct barangay names")
-    updated = correct_barangay_name(connection, code, current_name, new_name)
-    print(f"  Barangay {code} renamed at {updated} location(s).")
+    points = correct_barangay_name(
+        connection, code, current_name, new_name, loaded_revno=barangay["revno"]
+    )
+    print(f"  Barangay {code} renamed. {points} location(s) now show '{new_name}'.")
 
 
 def _delete_location(connection, location, current_user=None):

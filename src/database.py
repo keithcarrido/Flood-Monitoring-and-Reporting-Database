@@ -25,6 +25,9 @@ def create_connection():
             user=os.getenv("DB_USER", "root"),
             password=os.getenv("DB_PASSWORD", ""),
             database=os.getenv("DB_NAME", "G05_floodmon"),
+            # Each plain read sees the latest saved data from other users.
+            # Saves still group their statements with transaction() below.
+            autocommit=True,
         )
     except Error as e:
         print(f"The error '{e}' occurred")
@@ -48,7 +51,7 @@ def fetch_one(connection, query, params=()):
 @contextmanager
 def transaction(connection):
     if connection.in_transaction:
-        # End any read snapshot left open so we see the latest saved data.
+        # Safety net: end anything left open so we start from the latest saved data.
         connection.commit()
     connection.start_transaction()
     cursor = connection.cursor(dictionary=True)

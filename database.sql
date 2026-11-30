@@ -15,7 +15,9 @@
 -- Mobile is NULL because no actual consented contact data is supplied.
 -- Household estimates, water depths and occurrence patterns are illustrative.
 -- Target: MySQL 8.0.16+; strict SQL mode required; CHECK clauses intentionally omitted.
--- Same six-table schema and field names as the preceding Group 05 script.
+-- Normalized fifteen-table schema: the six original tables plus barangay, roadloc,
+-- resloc and the six category-guidance lookup tables (roletype, loctype,
+-- statustype, reviewtype, trendtype, passtype; see NORMALIZATION CHANGES).
 -- This is a replacement creation script, NOT an in-place migration.
 -- Fresh load only. Existing tables cause errors. Stop on errors; do not use --force.
 -- No destructive DROP commands; no explicit character-set declarations.
@@ -28,6 +30,42 @@
 
 CREATE DATABASE IF NOT EXISTS G05_floodmon;
 USE G05_floodmon;
+-- NORMALIZATION CHANGES (3NF/BCNF and case-requested shared explanations):
+-- roletype, loctype, statustype, reviewtype, trendtype and passtype hold each
+-- permitted category label with one shared meaning (eliminating scattered ENUMs).
+-- barangay removes the brgycode -> brgyname transitive dependency from location
+-- and carries revno for optimistic concurrency on barangay name corrections.
+-- roadloc / resloc hold the Road-only and Residential-only details of a location,
+-- so location no longer carries inapplicable NULL columns.
+CREATE TABLE roletype (
+role VARCHAR(10) PRIMARY KEY,
+meaning VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE loctype (
+loctype VARCHAR(12) PRIMARY KEY,
+meaning VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE statustype (
+status VARCHAR(10) PRIMARY KEY,
+meaning VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE reviewtype (
+review VARCHAR(10) PRIMARY KEY,
+meaning VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE trendtype (
+trend VARCHAR(10) PRIMARY KEY,
+meaning VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE passtype (
+passable VARCHAR(12) PRIMARY KEY,
+meaning VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+CREATE TABLE barangay (
+brgycode VARCHAR(8) PRIMARY KEY,
+brgyname VARCHAR(80) NOT NULL,
+revno INT UNSIGNED NOT NULL DEFAULT 1
+) ENGINE=InnoDB;
 CREATE TABLE account (
 acctno VARCHAR(8) PRIMARY KEY,
 username VARCHAR(40) NOT NULL UNIQUE,
@@ -35,22 +73,32 @@ passhash VARCHAR(255) NOT NULL,
 fullname VARCHAR(100) NOT NULL,
 mobile VARCHAR(24) NULL,
 regat DATETIME NOT NULL,
-role ENUM('Citizen','Staff','Both') NOT NULL DEFAULT 'Citizen',
+role VARCHAR(10) NOT NULL DEFAULT 'Citizen',
 active TINYINT UNSIGNED NOT NULL DEFAULT 1,
-revno INT UNSIGNED NOT NULL DEFAULT 1
+revno INT UNSIGNED NOT NULL DEFAULT 1,
+FOREIGN KEY(role) REFERENCES roletype(role) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
 CREATE TABLE location (
 locno VARCHAR(8) PRIMARY KEY,
 locname VARCHAR(100) NOT NULL,
 brgycode VARCHAR(8) NOT NULL,
-brgyname VARCHAR(80) NOT NULL,
 landmark VARCHAR(180) NOT NULL,
-loctype ENUM('Road','Residential') NOT NULL,
-roadname VARCHAR(100) NULL,
-lanes SMALLINT UNSIGNED NULL,
-sitename VARCHAR(100) NULL,
-hhest INT UNSIGNED NULL,
-revno INT UNSIGNED NOT NULL DEFAULT 1
+loctype VARCHAR(12) NOT NULL,
+revno INT UNSIGNED NOT NULL DEFAULT 1,
+FOREIGN KEY(brgycode) REFERENCES barangay(brgycode) ON DELETE RESTRICT ON UPDATE RESTRICT,
+FOREIGN KEY(loctype) REFERENCES loctype(loctype) ON DELETE RESTRICT ON UPDATE RESTRICT
+) ENGINE=InnoDB;
+CREATE TABLE roadloc (
+locno VARCHAR(8) PRIMARY KEY,
+roadname VARCHAR(100) NOT NULL,
+lanes SMALLINT UNSIGNED NOT NULL,
+FOREIGN KEY(locno) REFERENCES location(locno) ON DELETE RESTRICT ON UPDATE RESTRICT
+) ENGINE=InnoDB;
+CREATE TABLE resloc (
+locno VARCHAR(8) PRIMARY KEY,
+sitename VARCHAR(100) NOT NULL,
+hhest INT UNSIGNED NOT NULL,
+FOREIGN KEY(locno) REFERENCES location(locno) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
 CREATE TABLE incident (
 incno VARCHAR(8) PRIMARY KEY,
@@ -58,11 +106,12 @@ locno VARCHAR(8) NOT NULL,
 openedat DATETIME NOT NULL,
 openedby VARCHAR(8) NOT NULL,
 summary VARCHAR(255) NOT NULL,
-status ENUM('Open','Closed') NOT NULL DEFAULT 'Open',
+status VARCHAR(10) NOT NULL DEFAULT 'Open',
 closedat DATETIME NULL,
 revno INT UNSIGNED NOT NULL DEFAULT 1,
 FOREIGN KEY(locno) REFERENCES location(locno) ON DELETE RESTRICT ON UPDATE RESTRICT,
-FOREIGN KEY(openedby) REFERENCES account(acctno) ON DELETE RESTRICT ON UPDATE RESTRICT
+FOREIGN KEY(openedby) REFERENCES account(acctno) ON DELETE RESTRICT ON UPDATE RESTRICT,
+FOREIGN KEY(status) REFERENCES statustype(status) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
 CREATE TABLE report (
 reportno VARCHAR(8) PRIMARY KEY,
@@ -73,7 +122,7 @@ sentat DATETIME NOT NULL,
 spotdesc VARCHAR(180) NOT NULL,
 details TEXT NOT NULL,
 depthcm DECIMAL(7,2) NULL,
-review ENUM('Pending','Accepted','Rejected') NOT NULL DEFAULT 'Pending',
+review VARCHAR(10) NOT NULL DEFAULT 'Pending',
 reviewby VARCHAR(8) NULL,
 reviewat DATETIME NULL,
 reviewnt VARCHAR(255) NULL,
@@ -81,6 +130,7 @@ incno VARCHAR(8) NULL,
 revno INT UNSIGNED NOT NULL DEFAULT 1,
 FOREIGN KEY(acctno) REFERENCES account(acctno) ON DELETE RESTRICT ON UPDATE RESTRICT,
 FOREIGN KEY(locno) REFERENCES location(locno) ON DELETE RESTRICT ON UPDATE RESTRICT,
+FOREIGN KEY(review) REFERENCES reviewtype(review) ON DELETE RESTRICT ON UPDATE RESTRICT,
 FOREIGN KEY(reviewby) REFERENCES account(acctno) ON DELETE RESTRICT ON UPDATE RESTRICT,
 FOREIGN KEY(incno) REFERENCES incident(incno) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
@@ -90,23 +140,25 @@ monseq SMALLINT UNSIGNED NOT NULL,
 obsat DATETIME NOT NULL,
 savedat DATETIME NOT NULL,
 staffno VARCHAR(8) NOT NULL,
-trend ENUM('Rising','Steady','Receding','Unknown') NOT NULL,
+trend VARCHAR(10) NOT NULL,
 depthcm DECIMAL(7,2) NULL,
 notes TEXT NOT NULL,
 revno INT UNSIGNED NOT NULL DEFAULT 1,
 PRIMARY KEY(incno,monseq),
 FOREIGN KEY(incno) REFERENCES incident(incno) ON DELETE RESTRICT ON UPDATE RESTRICT,
-FOREIGN KEY(staffno) REFERENCES account(acctno) ON DELETE RESTRICT ON UPDATE RESTRICT
+FOREIGN KEY(staffno) REFERENCES account(acctno) ON DELETE RESTRICT ON UPDATE RESTRICT,
+FOREIGN KEY(trend) REFERENCES trendtype(trend) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
 CREATE TABLE roadcheck (
 incno VARCHAR(8) NOT NULL,
 monseq SMALLINT UNSIGNED NOT NULL,
-passable ENUM('Passable','Restricted','Impassable','Unknown') NOT NULL,
+passable VARCHAR(12) NOT NULL,
 `restrict` VARCHAR(255) NULL,
 notes VARCHAR(255) NULL,
 revno INT UNSIGNED NOT NULL DEFAULT 1,
 PRIMARY KEY(incno,monseq),
-FOREIGN KEY(incno,monseq) REFERENCES monitor(incno,monseq) ON DELETE RESTRICT ON UPDATE RESTRICT
+FOREIGN KEY(incno,monseq) REFERENCES monitor(incno,monseq) ON DELETE RESTRICT ON UPDATE RESTRICT,
+FOREIGN KEY(passable) REFERENCES passtype(passable) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB;
 
 -- Application rules: enforce role/active eligibility and registration chronology;
@@ -123,8 +175,8 @@ FOREIGN KEY(incno,monseq) REFERENCES monitor(incno,monseq) ON DELETE RESTRICT ON
 
 -- ADDITIONAL APPLICATION VALIDATION AFTER REMOVING CHECK CLAUSES:
 -- active must be 0 or 1; each revno must be >= 1; required text is meaningful.
--- Road locations require roadname and positive lanes, with sitename/hhest NULL.
--- Residential locations require sitename/nonnegative hhest, road fields NULL.
+-- Each Road location has exactly one roadloc row (positive lanes) and no resloc row.
+-- Each Residential location has exactly one resloc row and no roadloc row.
 -- Open incidents have closedat NULL; Closed incidents require closedat>=openedat.
 -- Reports require obsat<=sentat; known report/monitor depthcm must be >= 0.
 -- Pending reports have reviewby/reviewat/reviewnt/incno NULL.
@@ -136,6 +188,51 @@ FOREIGN KEY(incno,monseq) REFERENCES monitor(incno,monseq) ON DELETE RESTRICT ON
 -- Retained PK/FK/ENUM/NOT NULL/type rules do not enforce all conditions listed.
 
 START TRANSACTION;
+
+-- roletype: 3 records
+INSERT INTO `roletype` (`role`, `meaning`) VALUES
+('Citizen', 'May send citizen flood reports.'),
+('Staff', 'May review reports, open/close incidents and record monitoring.'),
+('Both', 'May do everything a Citizen and a Staff account can do.');
+
+-- loctype: 2 records
+INSERT INTO `loctype` (`loctype`, `meaning`) VALUES
+('Road', 'A roadway point. Needs a road name and lane count; can receive road-passability assessments.'),
+('Residential', 'A residential cluster or sitio. Needs a site name and household estimate; never receives road assessments.');
+
+-- statustype: 2 records
+INSERT INTO `statustype` (`status`, `meaning`) VALUES
+('Open', 'The flooding occurrence is still being managed.'),
+('Closed', 'The occurrence has ended. It is kept as history and is never reopened.');
+
+-- reviewtype: 3 records
+INSERT INTO `reviewtype` (`review`, `meaning`) VALUES
+('Pending', 'Not yet reviewed by staff.'),
+('Accepted', 'Reviewed and linked to exactly one incident at the same point.'),
+('Rejected', 'Reviewed and not linked; a reason is recorded.');
+
+-- trendtype: 4 records
+INSERT INTO `trendtype` (`trend`, `meaning`) VALUES
+('Rising', 'Water level is increasing.'),
+('Steady', 'Water level is unchanged.'),
+('Receding', 'Water level is decreasing.'),
+('Unknown', 'A direction of change could not be established.');
+
+-- passtype: 4 records
+INSERT INTO `passtype` (`passable`, `meaning`) VALUES
+('Passable', 'No recorded passage restriction at that observation.'),
+('Restricted', 'Passage subject to a stated limitation (an explanation is required).'),
+('Impassable', 'Passage was recorded as unavailable at that observation.'),
+('Unknown', 'The passage condition could not be determined at that observation.');
+
+-- barangay: 6 records
+INSERT INTO `barangay` (`brgycode`, `brgyname`, `revno`) VALUES
+('BG01', 'San Isidro', 1),
+('BG02', 'Santa Cruz', 1),
+('BG03', 'San Roque', 1),
+('BG04', 'Santo Nino', 1),
+('BG05', 'Bagong Silang', 1),
+('BG06', 'San Jose', 1);
 
 -- account: 34 records
 INSERT INTO `account` (`acctno`, `username`, `passhash`, `fullname`, `mobile`, `regat`, `role`, `active`, `revno`) VALUES
@@ -175,20 +272,39 @@ INSERT INTO `account` (`acctno`, `username`, `passhash`, `fullname`, `mobile`, `
 ('AC034', 'rafaelmedina34', 'pbkdf2_sha256$600000$SBf+O5XDpov3aJqFP9AqQg==$E+8CbXHCu2PJpLGT1Cy/ZE0WIlmuMleQBoF+iNw+htU=', 'Rafael Medina', NULL, '2025-01-02 11:58:00', 'Both', 1, 1);
 
 -- location: 13 records
-INSERT INTO `location` (`locno`, `locname`, `brgycode`, `brgyname`, `landmark`, `loctype`, `roadname`, `lanes`, `sitename`, `hhest`, `revno`) VALUES
-('L001', 'Mabini Street drainage crossing', 'BG01', 'San Isidro', 'Beside the concrete drainage crossing near the public market', 'Road', 'Mabini Street', 2, NULL, NULL, 1),
-('L002', 'Riverside residential cluster', 'BG01', 'San Isidro', 'Footpath beside the downstream retaining wall', 'Residential', NULL, NULL, 'Riverside', 86, 1),
-('L003', 'Rizal Avenue low section', 'BG02', 'Santa Cruz', 'Low section opposite the covered court entrance', 'Road', 'Rizal Avenue', 2, NULL, NULL, 1),
-('L004', 'Sitio Maligaya eastern block', 'BG02', 'Santa Cruz', 'Communal water point at the eastern residential block', 'Residential', NULL, NULL, 'Sitio Maligaya', 64, 1),
-('L005', 'Bonifacio Street culvert', 'BG03', 'San Roque', 'Culvert at the junction with the barangay access lane', 'Road', 'Bonifacio Street', 2, NULL, NULL, 1),
-('L006', 'Purok Ilang-Ilang creekside', 'BG03', 'San Roque', 'Creekside footbridge beside the neighborhood meeting shed', 'Residential', NULL, NULL, 'Purok Ilang-Ilang', 52, 1),
-('L007', 'Del Pilar Road bridge approach', 'BG04', 'Santo Nino', 'Southern bridge approach beside the roadside drainage outlet', 'Road', 'Del Pilar Road', 2, NULL, NULL, 1),
-('L008', 'Sitio Pag-asa lower compound', 'BG04', 'Santo Nino', 'Shared access path at the lowest part of the compound', 'Residential', NULL, NULL, 'Sitio Pag-asa', 73, 1),
-('L009', 'Luna Street terminal frontage', 'BG05', 'Bagong Silang', 'Roadway in front of the tricycle terminal waiting area', 'Road', 'Luna Street', 2, NULL, NULL, 1),
-('L010', 'Purok Sampaguita inner lanes', 'BG05', 'Bagong Silang', 'Intersection of the two inner pedestrian lanes', 'Residential', NULL, NULL, 'Purok Sampaguita', 95, 1),
-('L011', 'Quezon Street school approach', 'BG06', 'San Jose', 'Approach to the school gate beside the roadside canal', 'Road', 'Quezon Street', 2, NULL, NULL, 1),
-('L012', 'Sitio Masagana creek bend', 'BG06', 'San Jose', 'Communal access path along the outer creek bend', 'Residential', NULL, NULL, 'Sitio Masagana', 58, 1),
-('L013', 'Purok Acacia upper block', 'BG06', 'San Jose', 'Raised access path near the neighborhood chapel', 'Residential', NULL, NULL, 'Purok Acacia', 47, 1);
+INSERT INTO `location` (`locno`, `locname`, `brgycode`, `landmark`, `loctype`, `revno`) VALUES
+('L001', 'Mabini Street drainage crossing', 'BG01', 'Beside the concrete drainage crossing near the public market', 'Road', 1),
+('L002', 'Riverside residential cluster', 'BG01', 'Footpath beside the downstream retaining wall', 'Residential', 1),
+('L003', 'Rizal Avenue low section', 'BG02', 'Low section opposite the covered court entrance', 'Road', 1),
+('L004', 'Sitio Maligaya eastern block', 'BG02', 'Communal water point at the eastern residential block', 'Residential', 1),
+('L005', 'Bonifacio Street culvert', 'BG03', 'Culvert at the junction with the barangay access lane', 'Road', 1),
+('L006', 'Purok Ilang-Ilang creekside', 'BG03', 'Creekside footbridge beside the neighborhood meeting shed', 'Residential', 1),
+('L007', 'Del Pilar Road bridge approach', 'BG04', 'Southern bridge approach beside the roadside drainage outlet', 'Road', 1),
+('L008', 'Sitio Pag-asa lower compound', 'BG04', 'Shared access path at the lowest part of the compound', 'Residential', 1),
+('L009', 'Luna Street terminal frontage', 'BG05', 'Roadway in front of the tricycle terminal waiting area', 'Road', 1),
+('L010', 'Purok Sampaguita inner lanes', 'BG05', 'Intersection of the two inner pedestrian lanes', 'Residential', 1),
+('L011', 'Quezon Street school approach', 'BG06', 'Approach to the school gate beside the roadside canal', 'Road', 1),
+('L012', 'Sitio Masagana creek bend', 'BG06', 'Communal access path along the outer creek bend', 'Residential', 1),
+('L013', 'Purok Acacia upper block', 'BG06', 'Raised access path near the neighborhood chapel', 'Residential', 1);
+
+-- roadloc: 6 records
+INSERT INTO `roadloc` (`locno`, `roadname`, `lanes`) VALUES
+('L001', 'Mabini Street', 2),
+('L003', 'Rizal Avenue', 2),
+('L005', 'Bonifacio Street', 2),
+('L007', 'Del Pilar Road', 2),
+('L009', 'Luna Street', 2),
+('L011', 'Quezon Street', 2);
+
+-- resloc: 7 records
+INSERT INTO `resloc` (`locno`, `sitename`, `hhest`) VALUES
+('L002', 'Riverside', 86),
+('L004', 'Sitio Maligaya', 64),
+('L006', 'Purok Ilang-Ilang', 52),
+('L008', 'Sitio Pag-asa', 73),
+('L010', 'Purok Sampaguita', 95),
+('L012', 'Sitio Masagana', 58),
+('L013', 'Purok Acacia', 47);
 
 -- incident: 24 records
 INSERT INTO `incident` (`incno`, `locno`, `openedat`, `openedby`, `summary`, `status`, `closedat`, `revno`) VALUES
@@ -433,8 +549,17 @@ INSERT INTO `roadcheck` (`incno`, `monseq`, `passable`, `restrict`, `notes`, `re
 COMMIT;
 
 -- Optional row-count verification; not report solutions.
+SELECT 'roletype' AS table_label, COUNT(*) AS row_count FROM `roletype`; -- expected 3
+SELECT 'loctype' AS table_label, COUNT(*) AS row_count FROM `loctype`; -- expected 2
+SELECT 'statustype' AS table_label, COUNT(*) AS row_count FROM `statustype`; -- expected 2
+SELECT 'reviewtype' AS table_label, COUNT(*) AS row_count FROM `reviewtype`; -- expected 3
+SELECT 'trendtype' AS table_label, COUNT(*) AS row_count FROM `trendtype`; -- expected 4
+SELECT 'passtype' AS table_label, COUNT(*) AS row_count FROM `passtype`; -- expected 4
+SELECT 'barangay' AS table_label, COUNT(*) AS row_count FROM `barangay`; -- expected 6
 SELECT 'account' AS table_label, COUNT(*) AS row_count FROM `account`; -- expected 34
 SELECT 'location' AS table_label, COUNT(*) AS row_count FROM `location`; -- expected 13
+SELECT 'roadloc' AS table_label, COUNT(*) AS row_count FROM `roadloc`; -- expected 6
+SELECT 'resloc' AS table_label, COUNT(*) AS row_count FROM `resloc`; -- expected 7
 SELECT 'incident' AS table_label, COUNT(*) AS row_count FROM `incident`; -- expected 24
 SELECT 'report' AS table_label, COUNT(*) AS row_count FROM `report`; -- expected 96
 SELECT 'monitor' AS table_label, COUNT(*) AS row_count FROM `monitor`; -- expected 72
@@ -442,7 +567,7 @@ SELECT 'roadcheck' AS table_label, COUNT(*) AS row_count FROM `roadcheck`; -- ex
 
 -- REVISION VERIFICATION NOTES
 -- Removed 16 CHECK clauses and 3 standalone INDEX declarations.
--- Retained 6 PRIMARY KEY, 9 FOREIGN KEY and 1 UNIQUE definitions.
+-- Normalized schema: 15 PRIMARY KEY, 18 FOREIGN KEY and 1 UNIQUE definitions.
 -- Original seed INSERTs and transaction/load-count suffix preserved unchanged,
 -- including all original credential hashes and demonstration/security warnings.
 -- Baseline and revised scripts loaded into adapted SQLite fixtures with retained

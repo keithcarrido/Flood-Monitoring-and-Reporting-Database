@@ -1,7 +1,7 @@
 from database import day_after, fetch_all, fetch_one, transaction
 from modules.auth import is_staff, require_staff
 from modules.display import print_fields, print_header
-from modules.enum import PASSABILITY, PASSABILITY_DISCLAIMER
+from modules.enum import PASSABILITY_DISCLAIMER, load_passability
 from modules.prompts import (
     InputCancelled,
     choose_menu_option,
@@ -90,16 +90,26 @@ def list_assessable_observations(connection, locno):
 # Rule checks
 # --------------------------------------------------------------------------
 
+# The permitted passability labels are checked against passtype at save time.
 def validate_assessment(passable, restrict, notes=None):
-    if passable not in PASSABILITY:
-        allowed = ", ".join(PASSABILITY)
-        raise RuleViolation(f"Passability must be one of: {allowed}.")
     if passable == "Restricted":
         cleaned_restrict = validate_required_text(restrict, "Restriction explanation", 255)
     else:
         cleaned_restrict = validate_optional_text(restrict, "Restriction explanation", 255)
     cleaned_notes = validate_optional_text(notes, "Notes", 255)
     return cleaned_restrict, cleaned_notes
+
+
+def _check_passability(cursor, passable):
+    cursor.execute("SELECT passable FROM passtype WHERE passable = %s", (passable,))
+    if cursor.fetchone() is None:
+        cursor.execute("SELECT passable FROM passtype ORDER BY passable")
+        allowed = ""
+        for row in cursor.fetchall():
+            if allowed:
+                allowed += ", "
+            allowed += row["passable"]
+        raise RuleViolation(f"Passability must be one of: {allowed}.")
 
 
 def _check_road_observation(cursor, incno, monseq):
@@ -129,6 +139,7 @@ def _check_road_observation(cursor, incno, monseq):
 def create_roadcheck(connection, incno, monseq, passable, restrict, notes):
     restrict, notes = validate_assessment(passable, restrict, notes)
     with transaction(connection) as cursor:
+        _check_passability(cursor, passable)
         _check_road_observation(cursor, incno, monseq)
 
         cursor.execute("SELECT incno FROM roadcheck WHERE incno = %s AND monseq = %s FOR UPDATE", (incno, monseq))
@@ -155,6 +166,7 @@ def update_roadcheck(connection, incno, monseq, loaded_revno, passable, restrict
     restrict, notes = validate_assessment(passable, restrict, notes)
     with transaction(connection) as cursor:
         _lock_roadcheck(cursor, incno, monseq, loaded_revno)
+        _check_passability(cursor, passable)
         _check_road_observation(cursor, incno, monseq)
         query = """
             UPDATE roadcheck
@@ -174,13 +186,14 @@ def delete_roadcheck(connection, incno, monseq, loaded_revno):
 # SCREENS: command-line menus
 # ==========================================================================
 
+# Management needs a signed-in Staff or Both account; no user means view only.
 def _can_manage(current_user):
-    return current_user is None or is_staff(current_user)
+    return is_staff(current_user)
 
 
+# Always rechecks the saved account; a missing user is refused, not let through.
 def _check_staff_access(connection, current_user, action_label):
-    if current_user is not None:
-        require_staff(connection, current_user, action_label)
+    require_staff(connection, current_user, action_label)
 
 
 def run_roadcheck_workspace(connection, location, current_user=None):
@@ -215,7 +228,7 @@ def _search_and_view(connection, location, current_user=None):
     incno = prompt_text("Incident reference (exact)", 8, required=False)
     monseq = prompt_int("Observation sequence", minimum=1, required=False)
     observed_from, observed_to = prompt_date_range("Observed on or after", "Observed on or before")
-    passable = prompt_choice("Passability", PASSABILITY, allow_all=True)
+    passable = prompt_choice("Passability", load_passability(connection), allow_all=True)
     filters = {
         "incno": incno,
         "monseq": monseq,
@@ -242,12 +255,13 @@ def _run_assessment_detail(connection, incno, monseq, current_user=None):
             return
 
         print_header(f"Road Assessment {incno} / sequence {monseq}")
+        passability = load_passability(connection)
         print_fields([
             ("Incident", assessment["incno"]),
             ("Sequence", assessment["monseq"]),
             ("Observed at", assessment["obsat"]),
             ("Observation staff", f"{assessment['staffno']} - {assessment['staffname']}"),
-            ("Passability", f"{assessment['passable']} - {PASSABILITY[assessment['passable']]}"),
+            ("Passability", f"{assessment['passable']} - {passability[assessment['passable']]}"),
             ("Restriction", assessment["restrict"]),
             ("Notes", assessment["notes"]),
             ("Revision", assessment["revno"]),
@@ -274,9 +288,9 @@ def _run_assessment_detail(connection, incno, monseq, current_user=None):
 # Actions
 # --------------------------------------------------------------------------
 
-def _prompt_assessment_values(current=None):
+def _prompt_assessment_values(connection, current=None):
     current = current or {}
-    passable = prompt_choice("Passability", PASSABILITY, default=current.get("passable"))
+    passable = prompt_choice("Passability", load_passability(connection), default=current.get("passable"))
 
     restrict_default = current.get("restrict")
     if current.get("passable") == "Restricted" and passable != "Restricted":
@@ -318,7 +332,7 @@ def _create_assessment(connection, location, current_user=None):
     if observation is None:
         raise InputCancelled
 
-    passable, restrict, notes = _prompt_assessment_values()
+    passable, restrict, notes = _prompt_assessment_values(connection)
     pair = f"{observation['incno']}/{observation['monseq']}"
     if not confirm(f"Save assessment '{passable}' for observation {pair}?"):
         raise InputCancelled
@@ -336,7 +350,7 @@ def _correct_assessment(connection, assessment, current_user=None):
     print_header(f"Correct Assessment {pair}")
     print("Press Enter to keep a current value. Type /c to cancel.")
 
-    passable, restrict, notes = _prompt_assessment_values(assessment)
+    passable, restrict, notes = _prompt_assessment_values(connection, assessment)
     if not confirm(f"Save corrections to {pair}?"):
         raise InputCancelled
 

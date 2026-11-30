@@ -4,5 +4,4 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
-docs/
 mysql_data/
