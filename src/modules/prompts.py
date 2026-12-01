@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from mysql.connector import Error as DatabaseError
+import pwinput
 
 from modules.display import DATE_FORMAT, format_value, print_table
 from modules.validate import RuleViolation, is_meaningful_text
@@ -206,4 +207,8 @@ def prompt_date_range(from_label, to_label):
             print("  The start date must be no later than the end date.")
             continue
         return start, end
+
+
+def prompt_password(prompt="Password: ", mask="*"):
+    return pwinput.pwinput(prompt=prompt, mask=mask)
 

@@ -1,26 +1,51 @@
 from database import fetch_one
+from modules.accounts.security import verify_password
 from modules.enum import Role
+from modules.prompts import prompt_password
 from modules.validate import RuleViolation
 
 ACTIVE = 1
 STAFF_ROLES = (Role.STAFF, Role.BOTH)
 CITIZEN_ROLES = (Role.CITIZEN, Role.BOTH)
 
+
 def login(connection):
-    user = fetch_one(
+    try:
+        username = input("Username: ").strip()
+        password = prompt_password("Password: ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+    if not username or not password:
+        print("Username and password are required.")
+        return None
+
+    row = fetch_one(
         connection,
         """
-        SELECT acctno, username, fullname, role, active, regat
+        SELECT acctno, username, passhash, fullname, role, active, regat
         FROM account
-        WHERE active = %s AND role IN ('Staff', 'Both')
-        ORDER BY acctno
-        LIMIT 1
+        WHERE username = %s
         """,
-        (ACTIVE,),
+        (username,),
     )
-    if user is None:
-        print("Sign-in is currently unavailable. Please contact your administrator.")
+    if row is None or not verify_password(password, row.get("passhash")):
+        print("Invalid username or password.")
         return None
+
+    if row["active"] != ACTIVE:
+        print("Your account is inactive. Please contact your administrator.")
+        return None
+
+    user = {
+        "acctno": row["acctno"],
+        "username": row["username"],
+        "fullname": row["fullname"],
+        "role": row["role"],
+        "active": row["active"],
+        "regat": row["regat"],
+    }
     print(f"Welcome, {user['fullname']}!")
     return user
 

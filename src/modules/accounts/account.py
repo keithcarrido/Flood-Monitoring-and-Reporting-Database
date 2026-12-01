@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta
-from getpass import getpass
 
 from database import create_connection
 from modules.accounts.security import hash_password
@@ -34,7 +33,7 @@ def parse_date(text):
 def ask_new_password(label="Password: "):
     """Any length is allowed, but the password cannot be empty."""
     while True:
-        pw = getpass(label)
+        pw = input(label)
         if pw.strip():
             return pw
         print("The password cannot be empty. Please try again.")
