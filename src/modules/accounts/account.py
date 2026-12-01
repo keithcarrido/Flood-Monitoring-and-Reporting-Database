@@ -31,6 +31,15 @@ def parse_date(text):
     except ValueError:
         return None
 
+def ask_new_password(label="Password: "):
+    """Any length is allowed, but the password cannot be empty."""
+    while True:
+        pw = getpass(label)
+        if pw.strip():
+            return pw
+        print("The password cannot be empty. Please try again.")
+
+
 # Search ----------------------------------------------------------------
 
 def search_accounts(acctno=None, username=None, fullname=None, mobile=None,
@@ -200,8 +209,8 @@ def create_account(username, fullname, password, mobile=None, role="Citizen"):
         return "A value is too long (username 40, full name 100)."
     if mobile and len(mobile) > 24:
         return "Mobile is too long (24 characters at most)."
-    if len(password) < 8:
-        return "Password must be at least 8 characters."
+    if not password.strip():
+        return "The password cannot be empty."
 
     conn = get_connection()
     cur = conn.cursor()
@@ -277,7 +286,7 @@ def create_flow(current_user):
 
     username = input("Username: ").strip()
     mobile = input("Mobile (optional, press Enter to skip): ").strip() or None
-    password = getpass("Password: ")
+    password = ask_new_password()
 #to-changed
 
     # only Staff or Both users may assign an elevated role
@@ -371,10 +380,7 @@ def change_password_flow(current_user):
         print("You can only change your own password.")
         return
 
-    password = getpass("New password: ")
-    if len(password) < 8:
-        print("Password must be at least 8 characters.")
-        return
+    password = ask_new_password("New password: ")
 
     conn = get_connection()
     cur = conn.cursor()
