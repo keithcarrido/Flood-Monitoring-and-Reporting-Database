@@ -225,6 +225,16 @@ def update_monitor(connection, incno, monseq, loaded_revno, obsat, savedat, tren
         cursor.execute(query, (obsat, savedat, trend, depthcm, notes, incno, monseq, loaded_revno))
 
 
+# the road assessment is owned by member 2, so it has to be resolved there first
+def delete_monitor(connection, incno, monseq, loaded_revno):
+    with transaction(connection) as cursor:
+        lock_monitor(cursor, incno, monseq, loaded_revno)
+        cursor.execute("SELECT incno FROM roadcheck WHERE incno = %s AND monseq = %s FOR UPDATE", (incno, monseq))
+        if cursor.fetchone():
+            raise RuleViolation(f"Observation {incno}/{monseq} has a road assessment. Resolve it first in Locations > Road Assessments.")
+        cursor.execute("DELETE FROM monitor WHERE incno = %s AND monseq = %s", (incno, monseq))
+
+
 # ==========================================================================
 # screens
 # ==========================================================================
@@ -353,11 +363,36 @@ def _run_detail(connection, current_user, incno, monseq):
             return
         _show(connection, obs)
 
-        choice = choose_menu_option([("1", "Correct this observation"), ("0", "Back")])
+        choice = choose_menu_option([
+            ("1", "Correct this observation"),
+            ("2", "Delete this observation (entered by mistake only)"),
+            ("0", "Back"),
+        ])
         if choice == "1":
             run_action(_correct, connection, current_user, obs)
+        elif choice == "2":
+            run_action(_delete, connection, current_user, obs)
+            # if it is gone, there is nothing left to show
+            if get_monitor(connection, incno, monseq) is None:
+                return
         else:
             return
+
+
+def _delete(connection, current_user, obs):
+    require_staff(connection, current_user, "delete monitoring observations")
+    pair = f"{obs['incno']}/{obs['monseq']}"
+    if obs["has_assessment"]:
+        print(f"  Observation {pair} has a road assessment. Resolve it first in Locations > Road Assessments.")
+        return
+
+    print("  Only delete an observation that was entered by mistake. This cannot be undone.")
+    if not confirm(f"Permanently delete observation {pair}?"):
+        raise InputCancelled
+
+    require_staff(connection, current_user, "delete monitoring observations")
+    delete_monitor(connection, obs["incno"], obs["monseq"], obs["revno"])
+    print(f"  Observation {pair} deleted.")
 
 
 def _correct(connection, current_user, obs):
