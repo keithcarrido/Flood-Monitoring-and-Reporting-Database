@@ -78,4 +78,3 @@ def require_staff(connection, current_user, action_label="perform this action"):
 
 def require_citizen(connection, current_user, action_label="perform this action"):
     return require_role(connection, current_user, CITIZEN_ROLES, action_label)
-
