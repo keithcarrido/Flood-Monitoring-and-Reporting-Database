@@ -48,15 +48,19 @@ def main():
                     print("\nGoodbye!")
                     break
 
-                if choice == "1":
-                    current_user = login(connection)
-                elif choice == "2":
-                    run_registration(connection)
-                elif choice == "0":
-                    print("Goodbye!")
+                try:
+                    if choice == "1":
+                        current_user = login(connection)
+                    elif choice == "2":
+                        run_registration(connection)
+                    elif choice == "0":
+                        print("Goodbye!")
+                        break
+                    else:
+                        print("Invalid choice. Please enter 0, 1 or 2.")
+                except (EOFError, KeyboardInterrupt):
+                    print("\nGoodbye!")
                     break
-                else:
-                    print("Invalid choice. Please enter 0, 1 or 2.")
             else:
                 # Reload session account so mid-session role/activation changes apply immediately.
                 refreshed = get_session_account(connection, current_user["acctno"])

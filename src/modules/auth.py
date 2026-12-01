@@ -1,8 +1,7 @@
-from getpass import getpass
-
 from database import fetch_one
 from modules.accounts.security import verify_password
 from modules.enum import Role
+from modules.prompts import prompt_password
 from modules.validate import RuleViolation
 
 ACTIVE = 1
@@ -10,11 +9,24 @@ MAX_ATTEMPTS = 3
 STAFF_ROLES = (Role.STAFF, Role.BOTH)
 CITIZEN_ROLES = (Role.CITIZEN, Role.BOTH)
 
+
 def login(connection):
-    """Ask for a username and password and verify them against the account table."""
-    for _ in range(MAX_ATTEMPTS):
-        username = input("Username: ").strip()
-        password = getpass("Password: ")
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            username = input("Username (blank to cancel): ").strip()
+            if not username:
+                return None
+            password = prompt_password("Password: ", mask="*")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return None
+
+        if not password:
+            if attempt < MAX_ATTEMPTS - 1:
+                print("Password is required. Please try again.")
+            else:
+                print("Password is required.")
+            continue
 
         user = fetch_one(
             connection,
@@ -26,7 +38,10 @@ def login(connection):
             (username,),
         )
         if user is None or not verify_password(password, user["passhash"]):
-            print("Invalid username or password. Please try again.")
+            if attempt < MAX_ATTEMPTS - 1:
+                print("Invalid username or password. Please try again.")
+            else:
+                print("Invalid username or password.")
             continue
         if user["active"] != ACTIVE:
             print("This account is inactive and cannot sign in.")
@@ -78,4 +93,3 @@ def require_staff(connection, current_user, action_label="perform this action"):
 
 def require_citizen(connection, current_user, action_label="perform this action"):
     return require_role(connection, current_user, CITIZEN_ROLES, action_label)
-
