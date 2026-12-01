@@ -3,7 +3,13 @@ from datetime import date, datetime
 from database import day_after, fetch_all, fetch_one, like_pattern, transaction
 from modules.auth import ACTIVE, STAFF_ROLES, require_staff
 from modules.display import format_value, print_fields, print_header, print_table
-from modules.enum import IncidentStatus, load_location_types, load_trends
+from modules.enum import (
+    IncidentStatus,
+    LocType,
+    PASSABILITY_DISCLAIMER,
+    load_location_types,
+    load_trends,
+)
 from modules.locations.incident import list_eligible_staff
 from modules.prompts import (
     CANCEL_WORD,
@@ -12,6 +18,7 @@ from modules.prompts import (
     confirm,
     prompt_choice,
     prompt_date,
+    prompt_date_range,
     prompt_datetime,
     prompt_int,
     prompt_text,
@@ -19,7 +26,12 @@ from modules.prompts import (
     select_row,
 )
 from modules.reports.report import parse_depth
-from modules.validate import RuleViolation, StaleRecordError, validate_required_text
+from modules.validate import (
+    RuleViolation,
+    StaleRecordError,
+    validate_int_range,
+    validate_required_text,
+)
 
 NOTES_MAX = 65535  # text column
 
@@ -135,14 +147,21 @@ def propose_sequence(connection, incno):
 # ==========================================================================
 
 def check_values(obsat, savedat, depthcm, notes):
+    if not isinstance(obsat, datetime) or not isinstance(savedat, datetime):
+        raise RuleViolation("Observation time and saving time must be valid timestamps.")
     now = datetime.now()
     if obsat > now or savedat > now:
         raise RuleViolation("Actual times cannot be in the future.")
     if savedat < obsat:
         raise RuleViolation("Saving time cannot be earlier than the observation time.")
-    if depthcm is not None and depthcm < 0:
-        raise RuleViolation("Depth cannot be negative.")
-    return validate_required_text(notes, "Notes", NOTES_MAX)
+    if depthcm is not None:
+        if isinstance(depthcm, bool):
+            raise RuleViolation("Depth must be a number of centimetres.")
+        depthcm = parse_depth(depthcm)
+    cleaned_notes = validate_required_text(notes, "Notes", NOTES_MAX)
+    if len(cleaned_notes.encode("utf-8")) > NOTES_MAX:
+        raise RuleViolation(f"Notes must be at most {NOTES_MAX} bytes.")
+    return depthcm, cleaned_notes
 
 
 def check_trend(cursor, trend):
@@ -180,7 +199,7 @@ def check_in_incident_window(incident, obsat):
 
 
 def create_monitor(connection, incno, staffno, obsat, savedat, trend, depthcm, notes):
-    notes = check_values(obsat, savedat, depthcm, notes)
+    depthcm, notes = check_values(obsat, savedat, depthcm, notes)
     with transaction(connection) as cursor:
         # row lock makes concurrent saves take turns (no duplicate seq)
         cursor.execute("SELECT status, openedat, closedat FROM incident WHERE incno = %s FOR UPDATE", (incno,))
@@ -222,13 +241,13 @@ def lock_monitor(cursor, incno, monseq, loaded_revno):
 
 # incident, seq and staff are not editable here
 def update_monitor(connection, incno, monseq, loaded_revno, obsat, savedat, trend, depthcm, notes):
-    notes = check_values(obsat, savedat, depthcm, notes)
+    depthcm, notes = check_values(obsat, savedat, depthcm, notes)
     with transaction(connection) as cursor:
         incident, current = lock_monitor(cursor, incno, monseq, loaded_revno)
         check_in_incident_window(incident, obsat)
         check_trend(cursor, trend)
 
-        cursor.execute("SELECT regat FROM account WHERE acctno = %s", (current["staffno"],))
+        cursor.execute("SELECT regat FROM account WHERE acctno = %s FOR SHARE", (current["staffno"],))
         if cursor.fetchone()["regat"] > obsat:
             raise RuleViolation("Observation time cannot be before the responsible staff member registered.")
 
@@ -240,7 +259,7 @@ def update_monitor(connection, incno, monseq, loaded_revno, obsat, savedat, tren
         cursor.execute(query, (obsat, savedat, trend, depthcm, notes, incno, monseq, loaded_revno))
 
 
-# the road assessment is owned by member 2, so it has to be resolved there first
+# road assessments belong to the Locations module and must be resolved there first
 def delete_monitor(connection, incno, monseq, loaded_revno):
     with transaction(connection) as cursor:
         lock_monitor(cursor, incno, monseq, loaded_revno)
@@ -255,8 +274,7 @@ def delete_monitor(connection, incno, monseq, loaded_revno):
 def observation_summary(connection, start, end, locno=None, staffno=None, loctype=None, min_count=0):
     if start is None or end is None or start > end:
         raise RuleViolation("Start and end dates are required, and the start must be no later than the end.")
-    if min_count < 0:
-        raise RuleViolation("The minimum must be a whole number of 0 or more.")
+    min_count = validate_int_range(min_count, "Minimum observation count", minimum=0)
 
     query = """
         SELECT l.locno, l.locname,
@@ -306,7 +324,7 @@ def run_monitor_menu(connection, current_user):
         elif choice == "2":
             run_action(_create, connection, current_user)
         elif choice == "3":
-            run_action(run_observation_report, connection)
+            run_action(run_observation_report, connection, current_user)
         else:
             return
 
@@ -388,6 +406,7 @@ def _create(connection, current_user):
 
 
 def _search_and_view(connection, current_user):
+    require_staff(connection, current_user, "view monitoring observations")
     print_header("Find Observations")
     print("Search filters - press Enter to skip any of them. Type /c to cancel.")
     incno = prompt_text("Incident reference (exact)", 8, required=False)
@@ -395,10 +414,7 @@ def _search_and_view(connection, current_user):
     location = prompt_text("Location reference, point name or landmark", 180, required=False)
     staffno = prompt_text("Staff account reference (exact)", 8, required=False)
     trend = prompt_choice("Trend", load_trends(connection), allow_all=True)
-    observed_from = prompt_date("Observed on or after", required=False)
-    observed_to = prompt_date("Observed on or before", required=False)
-    if observed_from and observed_to and observed_from > observed_to:
-        raise RuleViolation("The start date must be no later than the end date.")
+    observed_from, observed_to = prompt_date_range("Observed on or after", "Observed on or before")
 
     rows = search_monitors(connection, incno, monseq, location, staffno, trend, observed_from, observed_to)
     if not rows:
@@ -413,6 +429,7 @@ def _search_and_view(connection, current_user):
 # reload each loop so the new values show after a correction
 def _run_detail(connection, current_user, incno, monseq):
     while True:
+        require_staff(connection, current_user, "view monitoring observations")
         obs = get_monitor(connection, incno, monseq)
         if obs is None:
             print(f"  Observation {incno}/{monseq} no longer exists.")
@@ -498,14 +515,17 @@ def _show(connection, obs):
         fields.append(("Road assessment", f"{obs['passable']} (read-only here)"))
         fields.append(("  Restriction", obs["restrict_text"]))
         fields.append(("  Assessment notes", obs["road_notes"]))
-    elif obs["loctype"] == "Road":
+    elif obs["loctype"] == LocType.ROAD:
         fields.append(("Road assessment", "(none attached)"))
     else:
         fields.append(("Road assessment", "(not applicable - Residential point)"))
     print_fields(fields)
+    if obs["has_assessment"]:
+        print(f"  Note: {PASSABILITY_DISCLAIMER}")
 
 
-def run_observation_report(connection):
+def run_observation_report(connection, current_user):
+    require_staff(connection, current_user, "view Report 4")
     print_header(REPORT_TITLE)
     print("Type /c at any prompt to cancel. Leave a filter blank to include everything.")
     while True:
@@ -519,14 +539,19 @@ def run_observation_report(connection):
     loctype = prompt_choice("Physical type", load_location_types(connection), allow_all=True)
     minimum = prompt_int("Minimum observation count per location", minimum=0, default=0)
 
+    require_staff(connection, current_user, "view Report 4")
     rows = observation_summary(connection, start, end, locno, staffno, loctype, minimum)
 
+    if staffno:
+        staff_label = f"{staffno} (only that person's observations)"
+    else:
+        staff_label = "All"
+
     print_header(REPORT_TITLE)
-    print("  Responsible member   : Member 4")
     print(f"  Period (inclusive)   : {format_value(start)} to {format_value(end)}")
     print("  Date basis           : actual observation time")
     print(f"  Location             : {locno or 'All'}")
-    print(f"  Staff                : {staffno or 'All'} (only that person's observations)")
+    print(f"  Staff                : {staff_label}")
     print(f"  Physical type        : {loctype or 'All'}")
     print(f"  Minimum observations : {minimum}")
     print()
