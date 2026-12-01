@@ -2,9 +2,9 @@ from database import create_connection
 from modules.accounts.menu import run_account_menu, run_registration
 from modules.auth import ACTIVE, get_session_account, is_staff, login
 from modules.locations.location import run_location_menu
-from modules.monitoring.monitor import run_monitor_menu
 from modules.reports.menu import run_report_menu
 
+1
 
 def _build_main_menu(current_user):
     if is_staff(current_user):
@@ -88,7 +88,7 @@ def main():
                             case "3":
                                 run_report_menu(connection, current_user)
                             case "4":
-                                run_monitor_menu(connection, current_user)
+                                print("Monitoring Observations is not available yet. Please check back later.")
                             case "5":
                                 print("You have been signed out.")
                                 current_user = None
