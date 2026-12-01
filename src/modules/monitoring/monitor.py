@@ -1,9 +1,9 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from database import day_after, fetch_all, fetch_one, like_pattern, transaction
 from modules.auth import ACTIVE, STAFF_ROLES, require_staff
-from modules.display import format_value, print_fields, print_header
-from modules.enum import IncidentStatus, load_trends
+from modules.display import format_value, print_fields, print_header, print_table
+from modules.enum import IncidentStatus, load_location_types, load_trends
 from modules.locations.incident import list_eligible_staff
 from modules.prompts import (
     CANCEL_WORD,
@@ -22,6 +22,21 @@ from modules.reports.report import parse_depth
 from modules.validate import RuleViolation, StaleRecordError, validate_required_text
 
 NOTES_MAX = 65535  # text column
+
+REPORT_TITLE = "Report 4: Monitoring Observations by Location"
+DEFAULT_START = date(2025, 1, 1)
+DEFAULT_END = date(2025, 12, 31)
+
+REPORT_COLUMNS = [
+    ("Point ref", "locno"),
+    ("Point name", "locname"),
+    ("Observations", "observations"),
+    ("Incidents", "incidents"),
+    ("Staff", "staff"),
+    ("Known depths", "known_depths"),
+    ("Avg depth cm", "avg_depth"),
+    ("Max depth cm", "max_depth"),
+]
 
 # shared select, callers add where/order by
 MONITOR_QUERY = """
@@ -235,6 +250,44 @@ def delete_monitor(connection, incno, monseq, loaded_revno):
         cursor.execute("DELETE FROM monitor WHERE incno = %s AND monseq = %s", (incno, monseq))
 
 
+# one row per location, grouped by actual observation time (not saved time)
+# only locations with at least one qualifying observation can appear
+def observation_summary(connection, start, end, locno=None, staffno=None, loctype=None, min_count=0):
+    if start is None or end is None or start > end:
+        raise RuleViolation("Start and end dates are required, and the start must be no later than the end.")
+    if min_count < 0:
+        raise RuleViolation("The minimum must be a whole number of 0 or more.")
+
+    query = """
+        SELECT l.locno, l.locname,
+               COUNT(*) AS observations,
+               COUNT(DISTINCT m.incno) AS incidents,
+               COUNT(DISTINCT m.staffno) AS staff,
+               COUNT(m.depthcm) AS known_depths,
+               AVG(m.depthcm) AS avg_depth,
+               MAX(m.depthcm) AS max_depth
+        FROM monitor m
+        JOIN incident i ON i.incno = m.incno
+        JOIN location l ON l.locno = i.locno
+        WHERE m.obsat >= %(start)s AND m.obsat < %(end_before)s
+          AND (%(locno)s IS NULL OR l.locno = %(locno)s)
+          AND (%(staffno)s IS NULL OR m.staffno = %(staffno)s)
+          AND (%(loctype)s IS NULL OR l.loctype = %(loctype)s)
+        GROUP BY l.locno, l.locname
+        HAVING COUNT(*) >= %(min_count)s
+        ORDER BY observations DESC, l.locno
+    """
+    params = {
+        "start": start,
+        "end_before": day_after(end),
+        "locno": locno,
+        "staffno": staffno,
+        "loctype": loctype,
+        "min_count": min_count,
+    }
+    return fetch_all(connection, query, params)
+
+
 # ==========================================================================
 # screens
 # ==========================================================================
@@ -245,12 +298,15 @@ def run_monitor_menu(connection, current_user):
         choice = choose_menu_option([
             ("1", "Search and view observations"),
             ("2", "Record a new observation"),
+            ("3", "Monitoring Observations by Location (Report 4)"),
             ("0", "Back"),
         ])
         if choice == "1":
             run_action(_search_and_view, connection, current_user)
         elif choice == "2":
             run_action(_create, connection, current_user)
+        elif choice == "3":
+            run_action(run_observation_report, connection)
         else:
             return
 
@@ -447,3 +503,38 @@ def _show(connection, obs):
     else:
         fields.append(("Road assessment", "(not applicable - Residential point)"))
     print_fields(fields)
+
+
+def run_observation_report(connection):
+    print_header(REPORT_TITLE)
+    print("Type /c at any prompt to cancel. Leave a filter blank to include everything.")
+    while True:
+        start = prompt_date("Start date (inclusive)", default=DEFAULT_START)
+        end = prompt_date("End date (inclusive)", default=DEFAULT_END)
+        if start <= end:
+            break
+        print("  The start date must be no later than the end date.")
+    locno = prompt_text("Location reference (blank = all)", 8, required=False)
+    staffno = prompt_text("Staff reference (blank = all)", 8, required=False)
+    loctype = prompt_choice("Physical type", load_location_types(connection), allow_all=True)
+    minimum = prompt_int("Minimum observation count per location", minimum=0, default=0)
+
+    rows = observation_summary(connection, start, end, locno, staffno, loctype, minimum)
+
+    print_header(REPORT_TITLE)
+    print("  Responsible member   : Member 4")
+    print(f"  Period (inclusive)   : {format_value(start)} to {format_value(end)}")
+    print("  Date basis           : actual observation time")
+    print(f"  Location             : {locno or 'All'}")
+    print(f"  Staff                : {staffno or 'All'} (only that person's observations)")
+    print(f"  Physical type        : {loctype or 'All'}")
+    print(f"  Minimum observations : {minimum}")
+    print()
+
+    if not rows:
+        print("  No saved observations match. This is not proof that flooding never occurred.")
+        return
+
+    print_table(rows, REPORT_COLUMNS)
+    print(f"\n  {len(rows)} location(s). Unknown depths are left out of the depth figures; a recorded 0 cm is included.")
+    print("  A blank average or maximum means no depth was known for that location.")
