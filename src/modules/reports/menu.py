@@ -50,7 +50,7 @@ DATE_BASIS_CHOICES = {
 
 REPORT_LIST_COLUMNS = [
     ("Ref", "reportno"),
-    ("Reporter", "reporter"),
+    ("Reporter", lambda row: f"{row['acctno']} {row['reporter']}"),
     ("Point", "point"),
     ("Observed", "obsat"),
     ("Submitted", "sentat"),
@@ -398,12 +398,12 @@ def _review_report(connection, current_user, report):
 
     incno = None
     if decision == ACCEPTED:
-        incidents = compatible_incidents(connection, report["locno"])
+        incidents = compatible_incidents(connection, report["locno"], obsat=report["obsat"])
         if not incidents:
-            print(f"  No incident exists at point {report['locno']}.")
+            print(f"  No compatible incident exists at point {report['locno']}.")
             print("  Ask staff to open one in Locations > Incidents first, then review again.")
             return
-        print(f"\nIncidents at point {report['locno']} (open first):")
+        print(f"\nCompatible incidents at point {report['locno']} (open first):")
         incident = select_row(incidents, INCIDENT_COLUMNS, "incident")
         if incident is None:
             return

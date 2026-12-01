@@ -117,16 +117,21 @@ def list_locations(connection):
         "ORDER BY l.locno")
 
 
-def _incidents_at(connection, locno):
-    sql = ("SELECT incno, status, openedat, closedat, summary FROM incident WHERE locno = %s"
-           + ("" if ALLOW_CLOSED_INCIDENTS else " AND status = 'Open'")
-           + " ORDER BY (status = 'Open') DESC, openedat DESC, incno")
-    return fetch_all(connection, sql, (locno,))
+def _incidents_at(connection, locno, obsat=None):
+    sql = "SELECT incno, status, openedat, closedat, summary FROM incident WHERE locno = %s"
+    params = [locno]
+    if not ALLOW_CLOSED_INCIDENTS:
+        sql += " AND status = 'Open'"
+    elif obsat is not None:
+        sql += " AND (status = 'Open' OR closedat IS NULL OR closedat >= %s)"
+        params.append(_as_datetime(obsat, "Observation time"))
+    sql += " ORDER BY (status = 'Open') DESC, openedat DESC, incno"
+    return fetch_all(connection, sql, tuple(params))
 
 
-def compatible_incidents(connection, locno):
+def compatible_incidents(connection, locno, obsat=None):
     _refresh(connection)
-    return _incidents_at(connection, _ref(locno))
+    return _incidents_at(connection, _ref(locno), obsat=obsat)
 
 
 # ------------------------------------------------------------------ validation of the whole state
@@ -409,7 +414,7 @@ def review_report(connection, current_user, reportno, reviewer_acctno, decision,
             usable = (inc is not None and inc["locno"] == rep["locno"]
                       and (ALLOW_CLOSED_INCIDENTS or inc["status"] == IncidentStatus.OPEN))
             if not usable:
-                if not _incidents_at(connection, rep["locno"]):
+                if not _incidents_at(connection, rep["locno"], obsat=rep["obsat"]):
                     raise RuleViolation("No suitable incident exists at this point. Ask staff to open one "
                                         "in Locations > Incidents, then review again.")
                 raise RuleViolation("The chosen incident is not available for this report's point.")
@@ -490,12 +495,6 @@ def submission_summary(connection, current_user, date_from, date_to, locno=None,
         params.append(loctype)
         filters["loctype"] = loctype
 
-    review_labels = list(review_states)
-    order_disposition = "CASE r.review "
-    for idx in range(len(review_labels)):
-        order_disposition += f"WHEN '{review_labels[idx]}' THEN {idx + 1} "
-    order_disposition += "ELSE 99 END"
-
     sql = ("SELECT r.locno AS point_ref, l.locname AS point_name, r.review AS disposition, "
            "COUNT(*) AS submission_count, COUNT(DISTINCT r.acctno) AS account_count, "
            "COUNT(r.depthcm) AS known_depth_count, "
@@ -504,7 +503,7 @@ def submission_summary(connection, current_user, date_from, date_to, locno=None,
            "WHERE " + " AND ".join(where) + " "
            "GROUP BY r.locno, l.locname, r.review "
            "HAVING COUNT(*) >= %s "
-           "ORDER BY submission_count DESC, r.locno ASC, " + order_disposition)
+           "ORDER BY submission_count DESC, r.locno ASC, r.review ASC")
     params.append(minimum)
     _refresh(connection)
     raw_rows = fetch_all(connection, sql, tuple(params))
