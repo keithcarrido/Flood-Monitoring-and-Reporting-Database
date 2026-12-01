@@ -1,16 +1,27 @@
-from database import day_after, fetch_all, fetch_one, like_pattern
+from datetime import datetime
+
+from database import day_after, fetch_all, fetch_one, like_pattern, transaction
+from modules.auth import ACTIVE, STAFF_ROLES, require_staff
 from modules.display import format_value, print_fields, print_header
-from modules.enum import load_trends
+from modules.enum import IncidentStatus, load_trends
+from modules.locations.incident import list_eligible_staff
 from modules.prompts import (
+    CANCEL_WORD,
+    InputCancelled,
     choose_menu_option,
+    confirm,
     prompt_choice,
     prompt_date,
+    prompt_datetime,
     prompt_int,
     prompt_text,
     run_action,
     select_row,
 )
-from modules.validate import RuleViolation
+from modules.reports.report import parse_depth
+from modules.validate import RuleViolation, validate_required_text
+
+NOTES_MAX = 65535  # text column
 
 # shared select, callers add where/order by
 MONITOR_QUERY = """
@@ -87,6 +98,93 @@ def get_monitor(connection, incno, monseq):
     return fetch_one(connection, MONITOR_QUERY + "WHERE m.incno = %s AND m.monseq = %s", (incno, monseq))
 
 
+def list_open_incidents(connection):
+    query = """
+        SELECT i.incno, i.locno, l.locname, i.openedat, i.status, i.summary
+        FROM incident i
+        JOIN location l ON l.locno = i.locno
+        WHERE i.status = 'Open'
+        ORDER BY i.openedat DESC, i.incno
+    """
+    return fetch_all(connection, query)
+
+
+# suggestion only, recomputed on save
+def propose_sequence(connection, incno):
+    query = "SELECT COALESCE(MAX(monseq), 0) + 1 AS next_seq FROM monitor WHERE incno = %s"
+    return fetch_one(connection, query, (incno,))["next_seq"]
+
+
+# ==========================================================================
+# database: checks and saving
+# ==========================================================================
+
+def check_values(obsat, savedat, depthcm, notes):
+    now = datetime.now()
+    if obsat > now or savedat > now:
+        raise RuleViolation("Actual times cannot be in the future.")
+    if savedat < obsat:
+        raise RuleViolation("Saving time cannot be earlier than the observation time.")
+    if depthcm is not None and depthcm < 0:
+        raise RuleViolation("Depth cannot be negative.")
+    return validate_required_text(notes, "Notes", NOTES_MAX)
+
+
+def check_trend(cursor, trend):
+    cursor.execute("SELECT trend FROM trendtype WHERE trend = %s", (trend,))
+    if cursor.fetchone() is None:
+        cursor.execute("SELECT trend FROM trendtype ORDER BY trend")
+        allowed = ""
+        for row in cursor.fetchall():
+            if allowed:
+                allowed += ", "
+            allowed += row["trend"]
+        raise RuleViolation(f"Trend must be one of: {allowed}.")
+
+
+# recheck, account may have changed since the list was shown
+def check_staff(cursor, staffno, obsat):
+    cursor.execute("SELECT role, active, regat FROM account WHERE acctno = %s FOR SHARE", (staffno,))
+    account = cursor.fetchone()
+    if account is None:
+        raise RuleViolation(f"Account {staffno} does not exist.")
+    if account["active"] != ACTIVE:
+        raise RuleViolation(f"Account {staffno} is inactive and cannot record observations.")
+    if account["role"] not in STAFF_ROLES:
+        raise RuleViolation(f"Account {staffno} is a {account['role']} account. Only Staff or Both can record observations.")
+    if account["regat"] > obsat:
+        raise RuleViolation(f"Account {staffno} was registered after the observation time.")
+
+
+def create_monitor(connection, incno, staffno, obsat, savedat, trend, depthcm, notes):
+    notes = check_values(obsat, savedat, depthcm, notes)
+    with transaction(connection) as cursor:
+        # row lock makes concurrent saves take turns (no duplicate seq)
+        cursor.execute("SELECT status, openedat FROM incident WHERE incno = %s FOR UPDATE", (incno,))
+        incident = cursor.fetchone()
+        if incident is None:
+            raise RuleViolation(f"Incident {incno} no longer exists.")
+        if incident["status"] != IncidentStatus.OPEN:
+            raise RuleViolation(f"Incident {incno} is closed. A closed incident cannot get new observations.")
+        if obsat < incident["openedat"]:
+            raise RuleViolation(f"Observation time cannot be before the incident opened ({incident['openedat']:%Y-%m-%d %H:%M}).")
+
+        check_staff(cursor, staffno, obsat)
+        check_trend(cursor, trend)
+
+        cursor.execute("SELECT COALESCE(MAX(monseq), 0) + 1 AS next_seq FROM monitor WHERE incno = %s", (incno,))
+        monseq = cursor.fetchone()["next_seq"]
+        if monseq > 65535:  # smallint unsigned max
+            raise RuleViolation(f"Incident {incno} has run out of sequence numbers.")
+
+        query = """
+            INSERT INTO monitor (incno, monseq, obsat, savedat, staffno, trend, depthcm, notes, revno)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1)
+        """
+        cursor.execute(query, (incno, monseq, obsat, savedat, staffno, trend, depthcm, notes))
+        return monseq
+
+
 # ==========================================================================
 # screens
 # ==========================================================================
@@ -94,11 +192,80 @@ def get_monitor(connection, incno, monseq):
 def run_monitor_menu(connection, current_user):
     while True:
         print_header("Monitoring Observations")
-        choice = choose_menu_option([("1", "Search and view observations"), ("0", "Back")])
+        choice = choose_menu_option([
+            ("1", "Search and view observations"),
+            ("2", "Record a new observation"),
+            ("0", "Back"),
+        ])
         if choice == "1":
             run_action(_search_and_view, connection)
+        elif choice == "2":
+            run_action(_create, connection, current_user)
         else:
             return
+
+
+def _prompt_depth():
+    prompt = "Depth in cm (0 is a real depth) [optional, Enter = unknown]: "
+    while True:
+        raw = input(prompt).strip()
+        if raw.lower() == CANCEL_WORD:
+            raise InputCancelled
+        if raw == "":
+            return None
+        try:
+            return parse_depth(raw)
+        except RuleViolation as problem:
+            print(f"  {problem}")
+
+
+def _create(connection, current_user):
+    require_staff(connection, current_user, "record monitoring observations")
+    print_header("Record a Monitoring Observation")
+
+    incidents = list_open_incidents(connection)
+    if not incidents:
+        print("  No open incidents exist. Ask staff to open one in Locations > Incidents first.")
+        return
+    print("Type /c at any prompt to cancel. Nothing is saved until the end.")
+    print("Open incidents:")
+    incident_columns = [
+        ("Incident", "incno"),
+        ("Point", "locno"),
+        ("Point name", "locname"),
+        ("Opened", "openedat"),
+        ("Status", "status"),
+        ("Summary", "summary"),
+    ]
+    incident = select_row(incidents, incident_columns, "incident")
+    if incident is None:
+        return
+
+    staff_list = list_eligible_staff(connection)
+    if not staff_list:
+        print("  No eligible active Staff or Both account exists.")
+        return
+    print("\nEligible staff:")
+    staff_columns = [("Account", "acctno"), ("Username", "username"), ("Full name", "fullname"), ("Role", "role")]
+    staff = select_row(staff_list, staff_columns, "staff member")
+    if staff is None:
+        return
+
+    print(f"\nThe next sequence number will be {propose_sequence(connection, incident['incno'])}.")
+    print("It is worked out again when you save, in case someone else saves first.")
+    obsat = prompt_datetime("Observed at", default="now")
+    savedat = prompt_datetime("Saved at", default="now")
+    trend = prompt_choice("Trend", load_trends(connection))
+    depthcm = _prompt_depth()
+    notes = prompt_text("Notes (conditions observed)", NOTES_MAX)
+
+    if not confirm(f"Save this observation for incident {incident['incno']}?"):
+        raise InputCancelled
+
+    # recheck access right before saving
+    require_staff(connection, current_user, "record monitoring observations")
+    monseq = create_monitor(connection, incident["incno"], staff["acctno"], obsat, savedat, trend, depthcm, notes)
+    print(f"  Observation {incident['incno']}/{monseq} saved.")
 
 
 def _search_and_view(connection):
