@@ -1,4 +1,5 @@
 from database import create_connection
+from modules.accounts.menu import run_account_menu, run_registration
 from modules.auth import ACTIVE, get_session_account, is_staff, login
 from modules.locations.location import run_location_menu
 from modules.reports.menu import run_report_menu
@@ -18,7 +19,8 @@ def _build_main_menu(current_user):
     return [
         ("1", "Citizen Reports"),
         ("2", "Locations (browse only)"),
-        ("3", "Sign Out"),
+        ("3", "My Account"),
+        ("4", "Sign Out"),
         ("0", "Exit"),
     ]
 
@@ -36,6 +38,7 @@ def main():
             if current_user is None:
                 print("\n=== Flood Reporting and Monitoring System ===")
                 print("1. Login")
+                print("2. Register as a new Citizen")
                 print("0. Exit")
 
                 try:
@@ -46,11 +49,13 @@ def main():
 
                 if choice == "1":
                     current_user = login(connection)
+                elif choice == "2":
+                    run_registration(connection)
                 elif choice == "0":
                     print("Goodbye!")
                     break
                 else:
-                    print("Invalid choice. Please enter 0 or 1.")
+                    print("Invalid choice. Please enter 0, 1 or 2.")
             else:
                 # Reload session account so mid-session role/activation changes apply immediately.
                 refreshed = get_session_account(connection, current_user["acctno"])
@@ -76,7 +81,7 @@ def main():
                     if is_staff(current_user):
                         match choice:
                             case "1":
-                                print("Accounts is not available yet. Please check back later.")
+                                run_account_menu(connection, current_user)
                             case "2":
                                 run_location_menu(connection, current_user)
                             case "3":
@@ -98,13 +103,15 @@ def main():
                             case "2":
                                 run_location_menu(connection, current_user)
                             case "3":
+                                run_account_menu(connection, current_user)
+                            case "4":
                                 print("You have been signed out.")
                                 current_user = None
                             case "0":
                                 print("Goodbye!")
                                 break
                             case _:
-                                print("Invalid choice. Please enter a number from 0 to 3.")
+                                print("Invalid choice. Please enter a number from 0 to 4.")
                 except (EOFError, KeyboardInterrupt):
                     print("\nGoodbye!")
                     break
