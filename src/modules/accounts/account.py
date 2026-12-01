@@ -1,7 +1,15 @@
 from datetime import datetime, timedelta
 from getpass import getpass
-from database import create_connection as get_connection
+
+from database import create_connection
 from modules.accounts.security import hash_password
+
+
+def get_connection():
+    conn = create_connection()
+    if conn is None:
+        raise RuntimeError("Could not connect to the database.")
+    return conn
 
 # Helpers -----------------------------------------------------------------------
 
