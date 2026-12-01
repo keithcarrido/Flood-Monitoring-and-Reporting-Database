@@ -6,11 +6,16 @@ from mysql.connector import Error as DatabaseError
 from database import day_after, fetch_all, fetch_one, like_pattern, transaction
 from modules.auth import (ACTIVE, CITIZEN_ROLES, STAFF_ROLES, is_citizen, is_staff,
                           require_role, require_staff)
-from modules.enum import load_location_types, load_review_states
+from modules.enum import (
+    IncidentStatus,
+    ReviewStatus,
+    load_location_types,
+    load_review_states,
+)
 from modules.validate import (RuleViolation, StaleRecordError, validate_int_range,
                               validate_optional_text, validate_required_text)
 
-PENDING, ACCEPTED, REJECTED = "Pending", "Accepted", "Rejected"
+PENDING, ACCEPTED, REJECTED = ReviewStatus.PENDING, ReviewStatus.ACCEPTED, ReviewStatus.REJECTED
 
 # Column sizes matching database.sql.
 SPOT_MAX = 180
@@ -181,7 +186,7 @@ def _validate_state(connection, st):
             raise RuleViolation(f"Incident {st['incno']} does not exist.")
         if inc["locno"] != st["locno"]:
             raise RuleViolation("The incident must be at the same point as the report.")
-        if inc["status"] == "Closed" and inc["closedat"] is not None:
+        if inc["status"] == IncidentStatus.CLOSED and inc["closedat"] is not None:
             if st["obsat"] > _as_datetime(inc["closedat"], "Incident closure time"):
                 raise RuleViolation("Observation time cannot be after the linked incident's closure time.")
     else:
@@ -402,7 +407,7 @@ def review_report(connection, current_user, reportno, reviewer_acctno, decision,
             inc = fetch_one(connection, "SELECT incno, locno, status FROM incident WHERE incno = %s FOR UPDATE",
                             (_ref(incno),))
             usable = (inc is not None and inc["locno"] == rep["locno"]
-                      and (ALLOW_CLOSED_INCIDENTS or inc["status"] == "Open"))
+                      and (ALLOW_CLOSED_INCIDENTS or inc["status"] == IncidentStatus.OPEN))
             if not usable:
                 if not _incidents_at(connection, rep["locno"]):
                     raise RuleViolation("No suitable incident exists at this point. Ask staff to open one "

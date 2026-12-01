@@ -1,9 +1,10 @@
 from database import fetch_one
+from modules.enum import Role
 from modules.validate import RuleViolation
 
 ACTIVE = 1
-STAFF_ROLES = ("Staff", "Both")
-CITIZEN_ROLES = ("Citizen", "Both")
+STAFF_ROLES = (Role.STAFF, Role.BOTH)
+CITIZEN_ROLES = (Role.CITIZEN, Role.BOTH)
 
 def login(connection):
     user = fetch_one(

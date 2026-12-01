@@ -1,45 +1,45 @@
 from database import fetch_all
 from modules.validate import RuleViolation
 
-ROLES = {
-    "Citizen": "May send citizen flood reports.",
-    "Staff": "May review reports, open/close incidents and record monitoring.",
-    "Both": "May do everything a Citizen and a Staff account can do.",
-}
+# Category label constants matching the seeded lookup tables in database.sql.
+class Role:
+    CITIZEN = "Citizen"
+    STAFF = "Staff"
+    BOTH = "Both"
+
+
+class LocType:
+    ROAD = "Road"
+    RESIDENTIAL = "Residential"
+
+
+class IncidentStatus:
+    OPEN = "Open"
+    CLOSED = "Closed"
+
+
+class ReviewStatus:
+    PENDING = "Pending"
+    ACCEPTED = "Accepted"
+    REJECTED = "Rejected"
+
+
+class Trend:
+    RISING = "Rising"
+    STEADY = "Steady"
+    RECEDING = "Receding"
+    UNKNOWN = "Unknown"
+
+
+class Passability:
+    PASSABLE = "Passable"
+    RESTRICTED = "Restricted"
+    IMPASSABLE = "Impassable"
+    UNKNOWN = "Unknown"
 
 ACTIVE_STATES = {
     "1": "Active - may perform new actions.",
     "0": "Inactive - blocked from new actions; earlier records are kept.",
-}
-
-LOCATION_TYPES = {
-    "Road": "A roadway point. Needs a road name and lane count; can receive road-passability assessments.",
-    "Residential": "A residential cluster or sitio. Needs a site name and household estimate; never receives road assessments.",
-}
-
-INCIDENT_STATES = {
-    "Open": "The flooding occurrence is still being managed.",
-    "Closed": "The occurrence has ended. It is kept as history and is never reopened.",
-}
-
-REVIEW_STATES = {
-    "Pending": "Not yet reviewed by staff.",
-    "Accepted": "Reviewed and linked to exactly one incident at the same point.",
-    "Rejected": "Reviewed and not linked; a reason is recorded.",
-}
-
-TRENDS = {
-    "Rising": "Water level is increasing.",
-    "Steady": "Water level is unchanged.",
-    "Receding": "Water level is decreasing.",
-    "Unknown": "A direction of change could not be established.",
-}
-
-PASSABILITY = {
-    "Passable": "No recorded passage restriction at that observation.",
-    "Restricted": "Passage subject to a stated limitation (an explanation is required).",
-    "Impassable": "Passage was recorded as unavailable at that observation.",
-    "Unknown": "The passage condition could not be determined at that observation.",
 }
 
 PASSABILITY_DISCLAIMER = (
@@ -67,29 +67,38 @@ def _rows_to_ordered_labels(rows, key_column, table_name, preferred_order):
 
 def load_roles(connection):
     rows = fetch_all(connection, "SELECT role, meaning FROM roletype")
-    return _rows_to_ordered_labels(rows, "role", "roletype", ("Citizen", "Staff", "Both"))
+    return _rows_to_ordered_labels(rows, "role", "roletype", (Role.CITIZEN, Role.STAFF, Role.BOTH))
 
 
 def load_location_types(connection):
     rows = fetch_all(connection, "SELECT loctype, meaning FROM loctype")
-    return _rows_to_ordered_labels(rows, "loctype", "loctype", ("Road", "Residential"))
+    return _rows_to_ordered_labels(rows, "loctype", "loctype", (LocType.ROAD, LocType.RESIDENTIAL))
 
 
 def load_incident_states(connection):
     rows = fetch_all(connection, "SELECT status, meaning FROM statustype")
-    return _rows_to_ordered_labels(rows, "status", "statustype", ("Open", "Closed"))
+    return _rows_to_ordered_labels(rows, "status", "statustype", (IncidentStatus.OPEN, IncidentStatus.CLOSED))
 
 
 def load_review_states(connection):
     rows = fetch_all(connection, "SELECT review, meaning FROM reviewtype")
-    return _rows_to_ordered_labels(rows, "review", "reviewtype", ("Pending", "Accepted", "Rejected"))
+    return _rows_to_ordered_labels(
+        rows, "review", "reviewtype", (ReviewStatus.PENDING, ReviewStatus.ACCEPTED, ReviewStatus.REJECTED)
+    )
 
 
 def load_trends(connection):
     rows = fetch_all(connection, "SELECT trend, meaning FROM trendtype")
-    return _rows_to_ordered_labels(rows, "trend", "trendtype", ("Rising", "Steady", "Receding", "Unknown"))
+    return _rows_to_ordered_labels(
+        rows, "trend", "trendtype", (Trend.RISING, Trend.STEADY, Trend.RECEDING, Trend.UNKNOWN)
+    )
 
 
 def load_passability(connection):
     rows = fetch_all(connection, "SELECT passable, meaning FROM passtype")
-    return _rows_to_ordered_labels(rows, "passable", "passtype", ("Passable", "Restricted", "Impassable", "Unknown"))
+    return _rows_to_ordered_labels(
+        rows,
+        "passable",
+        "passtype",
+        (Passability.PASSABLE, Passability.RESTRICTED, Passability.IMPASSABLE, Passability.UNKNOWN),
+    )

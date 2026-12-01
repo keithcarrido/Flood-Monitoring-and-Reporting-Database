@@ -4,7 +4,7 @@ from datetime import datetime
 from database import day_after, fetch_all, fetch_one, transaction
 from modules.auth import ACTIVE, STAFF_ROLES, is_staff, require_staff
 from modules.display import print_fields, print_header, print_table
-from modules.enum import load_incident_states
+from modules.enum import IncidentStatus, load_incident_states
 from modules.prompts import (
     InputCancelled,
     choose_menu_option,
@@ -243,7 +243,7 @@ def open_incident(connection, locno, openedby, openedat, summary):
             raise RuleViolation(f"{locno} already has an open incident ({already_open['incno']}).")
 
         _check_staff_eligible(cursor, openedby, openedat)
-        _check_incident_status(cursor, "Open")
+        _check_incident_status(cursor, IncidentStatus.OPEN)
         # The new incident is open, so it must start after every earlier one closed.
         _check_no_overlap(cursor, locno, openedat, None)
 
@@ -280,7 +280,7 @@ def correct_incident(connection, incno, loaded_revno, summary, openedat, closeda
                 f"Opening time must be no later than the first monitoring observation ({earliest_monitoring:%Y-%m-%d %H:%M})."
             )
 
-        if incident["status"] == "Closed":
+        if incident["status"] == IncidentStatus.CLOSED:
             updated_incident = dict(incident)
             updated_incident["openedat"] = openedat
             _check_closure_time(updated_incident, closedat, latest_linked)
@@ -300,12 +300,12 @@ def correct_incident(connection, incno, loaded_revno, summary, openedat, closeda
 def close_incident(connection, incno, loaded_revno, closedat):
     with transaction(connection) as cursor:
         incident = _lock_incident(cursor, incno, loaded_revno)
-        if incident["status"] != "Open":
+        if incident["status"] != IncidentStatus.OPEN:
             raise RuleViolation(f"Incident {incno} is already closed. Closed incidents are never reopened.")
 
         _, latest_linked = _linked_time_bounds(cursor, incno)
         _check_closure_time(incident, closedat, latest_linked)
-        _check_incident_status(cursor, "Closed")
+        _check_incident_status(cursor, IncidentStatus.CLOSED)
 
         query = """
             UPDATE incident
@@ -318,7 +318,7 @@ def close_incident(connection, incno, loaded_revno, closedat):
 def delete_incident(connection, incno, loaded_revno):
     with transaction(connection) as cursor:
         incident = _lock_incident(cursor, incno, loaded_revno)
-        if incident["status"] != "Open":
+        if incident["status"] != IncidentStatus.OPEN:
             raise RuleViolation("Closed incidents are valid history and cannot be deleted.")
 
         cursor.execute("SELECT COUNT(*) AS total FROM report WHERE incno = %s", (incno,))
@@ -406,7 +406,7 @@ def _run_incident_detail(connection, incno, current_user=None):
             return
         _show_incident(connection, incident)
 
-        is_open = incident["status"] == "Open"
+        is_open = incident["status"] == IncidentStatus.OPEN
         options = []
         if _can_manage(current_user):
             options.append(("1", "Correct incident details"))
@@ -524,7 +524,7 @@ def _correct_incident(connection, incident, current_user=None):
     summary = prompt_text("Occurrence summary", 255, default=incident["summary"])
     openedat = prompt_datetime("Opening time", default=incident["openedat"])
     closedat = None
-    if incident["status"] == "Closed":
+    if incident["status"] == IncidentStatus.CLOSED:
         closedat = prompt_datetime("Closure time", default=incident["closedat"])
 
     if not confirm(f"Save corrections to {incident['incno']}?"):

@@ -1,7 +1,7 @@
 from database import day_after, fetch_all, fetch_one, transaction
 from modules.auth import is_staff, require_staff
 from modules.display import print_fields, print_header
-from modules.enum import PASSABILITY_DISCLAIMER, load_passability
+from modules.enum import LocType, PASSABILITY_DISCLAIMER, Passability, load_passability
 from modules.prompts import (
     InputCancelled,
     choose_menu_option,
@@ -92,7 +92,7 @@ def list_assessable_observations(connection, locno):
 
 # The permitted passability labels are checked against passtype at save time.
 def validate_assessment(passable, restrict, notes=None):
-    if passable == "Restricted":
+    if passable == Passability.RESTRICTED:
         cleaned_restrict = validate_required_text(restrict, "Restriction explanation", 255)
     else:
         cleaned_restrict = validate_optional_text(restrict, "Restriction explanation", 255)
@@ -125,7 +125,7 @@ def _check_road_observation(cursor, incno, monseq):
     parent = cursor.fetchone()
     if parent is None:
         raise RuleViolation(f"Observation {incno}/{monseq} does not exist.")
-    if parent["loctype"] != "Road":
+    if parent["loctype"] != LocType.ROAD:
         raise RuleViolation(
             f"Observation {incno}/{monseq} is at {parent['locno']}, a {parent['loctype']} point. "
             "Only Road points can have passability assessments."
@@ -197,7 +197,7 @@ def _check_staff_access(connection, current_user, action_label):
 
 
 def run_roadcheck_workspace(connection, location, current_user=None):
-    if location["loctype"] != "Road":
+    if location["loctype"] != LocType.ROAD:
         print(f"  {location['locno']} is a {location['loctype']} point. "
               "Road-passability assessments apply only to Road points.")
         return
@@ -293,12 +293,12 @@ def _prompt_assessment_values(connection, current=None):
     passable = prompt_choice("Passability", load_passability(connection), default=current.get("passable"))
 
     restrict_default = current.get("restrict")
-    if current.get("passable") == "Restricted" and passable != "Restricted":
+    if current.get("passable") == Passability.RESTRICTED and passable != Passability.RESTRICTED:
         # The old explanation describes a restriction that no longer applies.
         print("  The previous restriction explanation is cleared; enter new text only if it fits.")
         restrict_default = None
 
-    if passable == "Restricted":
+    if passable == Passability.RESTRICTED:
         restrict = prompt_text("Restriction explanation", 255, default=restrict_default)
     else:
         restrict = prompt_text("Restriction explanation", 255, required=False,

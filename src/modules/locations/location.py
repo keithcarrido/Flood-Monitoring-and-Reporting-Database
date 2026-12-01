@@ -3,7 +3,7 @@ import re
 from database import fetch_all, fetch_one, like_pattern, transaction
 from modules.auth import is_staff, require_staff
 from modules.display import print_fields, print_header, print_table
-from modules.enum import load_location_types
+from modules.enum import LocType, load_location_types
 from modules.locations.incident import run_incident_workspace, search_incidents
 from modules.locations.report import run_incident_openings_report
 from modules.locations.roadcheck import ASSESSMENT_LIST_COLUMNS, run_roadcheck_workspace, search_roadchecks
@@ -114,7 +114,7 @@ def suggest_next_locno(connection):
 
 def validate_type_details(details):
     loctype = details.get("loctype")
-    if loctype == "Road":
+    if loctype == LocType.ROAD:
         validate_required_text(details.get("roadname"), "Road name", 100)
         lanes = details.get("lanes")
         if lanes is None or isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1:
@@ -122,7 +122,7 @@ def validate_type_details(details):
         validate_int_range(lanes, "Lane count", minimum=1, maximum=MAX_LANES)
         if details.get("sitename") is not None or details.get("hhest") is not None:
             raise RuleViolation("Residential-only details must be blank for a Road point.")
-    elif loctype == "Residential":
+    elif loctype == LocType.RESIDENTIAL:
         validate_required_text(details.get("sitename"), "Cluster or sitio name", 100)
         hhest = details.get("hhest")
         if hhest is None or isinstance(hhest, bool) or not isinstance(hhest, int) or hhest < 0:
@@ -147,7 +147,7 @@ def _validate_location_details(details, require_locno=False):
         cleaned["brgyname"] = None
     cleaned["landmark"] = validate_required_text(details.get("landmark"), "Landmark description", 180)
     validate_type_details(cleaned)
-    if cleaned["loctype"] == "Road":
+    if cleaned["loctype"] == LocType.ROAD:
         cleaned["roadname"] = cleaned["roadname"].strip()
     else:
         cleaned["sitename"] = cleaned["sitename"].strip()
@@ -174,7 +174,7 @@ def _check_location_type(cursor, loctype):
 def _save_type_details(cursor, locno, cleaned):
     cursor.execute("DELETE FROM roadloc WHERE locno = %s", (locno,))
     cursor.execute("DELETE FROM resloc WHERE locno = %s", (locno,))
-    if cleaned["loctype"] == "Road":
+    if cleaned["loctype"] == LocType.ROAD:
         query = "INSERT INTO roadloc (locno, roadname, lanes) VALUES (%s, %s, %s)"
         cursor.execute(query, (locno, cleaned["roadname"], cleaned["lanes"]))
     else:
@@ -384,7 +384,7 @@ def run_location_workspace(connection, locno, current_user=None):
 
         _show_location(connection, location)
 
-        is_road = location["loctype"] == "Road"
+        is_road = location["loctype"] == LocType.ROAD
         if _can_manage(current_user):
             options = [
                 ("1", "Edit location details"),
@@ -418,7 +418,7 @@ def run_location_workspace(connection, locno, current_user=None):
 
 def _show_location(connection, location):
     print_header(f"Location {location['locno']} - {location['locname']}")
-    is_road = location["loctype"] == "Road"
+    is_road = location["loctype"] == LocType.ROAD
     not_applicable = f"(not applicable to {location['loctype']} points)"
     location_types = load_location_types(connection)
     print_fields([
@@ -480,7 +480,7 @@ def _prompt_barangay(connection, current_code=None):
 
 def _prompt_type_details(loctype, current=None):
     current = current if current and current["loctype"] == loctype else {}
-    if loctype == "Road":
+    if loctype == LocType.ROAD:
         return {
             "roadname": prompt_text("Road name", 100, default=current.get("roadname")),
             "lanes": prompt_int("Number of lanes", minimum=1, maximum=MAX_LANES, default=current.get("lanes")),
@@ -602,23 +602,3 @@ def _delete_location(connection, location, current_user=None):
     _check_staff_access(connection, current_user, "delete locations")
     delete_location(connection, locno, location["revno"])
     print(f"  Location {locno} deleted.")
-
-
-# --------------------------------------------------------------------------
-# Main-menu shortcuts: pick a location first, then open its workspace
-# --------------------------------------------------------------------------
-
-def run_incident_menu(connection, current_user=None):
-    print("Choose a location to see its incidents.")
-    run_action(_pick_location_then, connection, run_incident_workspace, current_user)
-
-
-def run_roadcheck_menu(connection, current_user=None):
-    print("Choose a Road location to see its road assessments.")
-    run_action(_pick_location_then, connection, run_roadcheck_workspace, current_user)
-
-
-def _pick_location_then(connection, open_workspace, current_user=None):
-    location = search_and_select_location(connection)
-    if location:
-        open_workspace(connection, location, current_user)
