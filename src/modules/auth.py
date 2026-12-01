@@ -1,53 +1,43 @@
+from getpass import getpass
+
 from database import fetch_one
 from modules.accounts.security import verify_password
 from modules.enum import Role
-from modules.prompts import prompt_password
 from modules.validate import RuleViolation
 
 ACTIVE = 1
+MAX_ATTEMPTS = 3
 STAFF_ROLES = (Role.STAFF, Role.BOTH)
 CITIZEN_ROLES = (Role.CITIZEN, Role.BOTH)
 
-
 def login(connection):
-    try:
+    """Ask for a username and password and verify them against the account table."""
+    for _ in range(MAX_ATTEMPTS):
         username = input("Username: ").strip()
-        password = prompt_password("Password: ")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return None
+        password = getpass("Password: ")
 
-    if not username or not password:
-        print("Username and password are required.")
-        return None
+        user = fetch_one(
+            connection,
+            """
+            SELECT acctno, username, passhash, fullname, role, active, regat
+            FROM account
+            WHERE username = %s
+            """,
+            (username,),
+        )
+        if user is None or not verify_password(password, user["passhash"]):
+            print("Invalid username or password. Please try again.")
+            continue
+        if user["active"] != ACTIVE:
+            print("This account is inactive and cannot sign in.")
+            return None
 
-    row = fetch_one(
-        connection,
-        """
-        SELECT acctno, username, passhash, fullname, role, active, regat
-        FROM account
-        WHERE username = %s
-        """,
-        (username,),
-    )
-    if row is None or not verify_password(password, row.get("passhash")):
-        print("Invalid username or password.")
-        return None
+        del user["passhash"]  # never keep the saved hash in the signed-in session
+        print(f"Welcome, {user['fullname']}!")
+        return user
 
-    if row["active"] != ACTIVE:
-        print("Your account is inactive. Please contact your administrator.")
-        return None
-
-    user = {
-        "acctno": row["acctno"],
-        "username": row["username"],
-        "fullname": row["fullname"],
-        "role": row["role"],
-        "active": row["active"],
-        "regat": row["regat"],
-    }
-    print(f"Welcome, {user['fullname']}!")
-    return user
+    print("Too many failed attempts. Returning to the main menu.")
+    return None
 
 
 def get_session_account(connection, acctno):
@@ -88,3 +78,4 @@ def require_staff(connection, current_user, action_label="perform this action"):
 
 def require_citizen(connection, current_user, action_label="perform this action"):
     return require_role(connection, current_user, CITIZEN_ROLES, action_label)
+
